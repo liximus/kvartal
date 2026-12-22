@@ -1,0 +1,41 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Project data, caches & debug artifacts
+cache/
+output/
+debug_facade.png
+debug_satellite.png
+CONTINUE.md
+RESEARCH.md
+
+# Local-only optional fetchers
+data_core/fetchers/pano_yandex.py
+
+# Secrets & local config
+.env
+.env.*
+
+# Android / Gradle
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/android/.idea/
+mobile/android/*.iml
+*.apk
+*.aab
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

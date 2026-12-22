@@ -1,0 +1,1155 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D-Map Data Core Inspector — Koptevo MCC</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { overflow: hidden; background: #9bc4eb; color: #e8edf5; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    #canvas-wrap { width: 100vw; height: 100vh; }
+
+    .panel {
+      position: fixed; background: rgba(18, 24, 34, 0.86); backdrop-filter: blur(10px);
+      border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 12px 14px;
+      font-size: 13px; box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    }
+    #hud-left { top: 14px; left: 14px; width: 282px; }
+    #hud-left h1 { font-size: 15px; font-weight: 600; margin-bottom: 4px; color: #fff; }
+    #hud-left .sub { font-size: 11px; color: #9fb0c7; margin-bottom: 10px; }
+    .mode-bar { display: flex; gap: 6px; margin-bottom: 10px; }
+    .mode-btn {
+      flex: 1; padding: 6px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.18);
+      background: rgba(255,255,255,0.08); color: #dce5f2; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .mode-btn.active { background: #3b82f6; border-color: #60a5fa; color: #fff; }
+    .mode-btn.evening.active { background: #4338ca; border-color: #818cf8; color: #fff; }
+
+    .toggle-row { display: flex; align-items: center; gap: 8px; margin: 5px 0; cursor: pointer; user-select: none; }
+    .toggle-row input { accent-color: #4cc9f0; }
+    .stats-box { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(255,255,255,0.12); font-size: 11.5px; color: #c4d0e2; line-height: 1.5; }
+    .hint { margin-top: 8px; font-size: 11px; color: #8b9bb5; }
+
+    #inspector {
+      top: 14px; right: 14px; width: 324px; max-height: calc(100vh - 28px); overflow-y: auto;
+      display: none;
+    }
+    #inspector h2 { font-size: 14px; margin-bottom: 2px; color: #fff; }
+    #inspector .id-line { font-size: 11px; color: #9ab0ce; margin-bottom: 10px; font-family: monospace; }
+    .kv { display: flex; justify-content: space-between; padding: 3px 0; border-bottom: 1px solid rgba(255,255,255,0.07); gap: 8px; }
+    .kv .k { color: #95a7c0; }
+    .kv .v { color: #f2f6fc; text-align: right; font-weight: 500; }
+    .section-title { margin-top: 10px; margin-bottom: 5px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: #79b8ff; }
+    .swatch-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-size: 12px; }
+    .swatch { width: 22px; height: 18px; border-radius: 4px; border: 1px solid rgba(255,255,255,0.35); flex-shrink: 0; }
+    .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10.5px; font-weight: 600; }
+    .badge.pano { background: #1d4e3e; color: #7ef2c2; }
+    .badge.osm { background: #223b5e; color: #8ec5ff; }
+    .badge.fb { background: #5a3420; color: #ffbe8a; }
+    .badge.sat { background: #2c4a26; color: #a8f09c; }
+    #loading {
+      position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+      background: #131b29; z-index: 99; font-size: 15px; color: #a8ccff;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="loading">Загрузка output/koptevo_tile.json и сборка процедурного 3D-города...</div>
+  <div id="canvas-wrap"></div>
+
+  <div id="hud-left" class="panel">
+    <h1>3D-Map Data Core Inspector</h1>
+    <div class="sub" id="tile-subtitle">Загрузка...</div>
+
+    <div class="mode-bar">
+      <button id="btn-day" class="mode-btn active">День</button>
+      <button id="btn-evening" class="mode-btn evening">Вечер</button>
+    </div>
+
+    <label class="toggle-row"><input type="checkbox" id="chk-sat" /> Спутник на земле (дебаг-слой)</label>
+    <label class="toggle-row"><input type="checkbox" id="chk-bld" checked /> Здания (5 арх. классов + крыши)</label>
+    <label class="toggle-row"><input type="checkbox" id="chk-trees" checked /> Деревья (воксельные кроны)</label>
+    <label class="toggle-row"><input type="checkbox" id="chk-infra" checked /> Дороги, тротуары, МЦК, трамвай</label>
+    <label class="toggle-row"><input type="checkbox" id="chk-barriers" checked /> Газоны, площадки, вода, заборы</label>
+    <label class="toggle-row"><input type="checkbox" id="chk-pins" checked /> Подъезды и остановки</label>
+
+    <div class="stats-box" id="stats-box"></div>
+    <div class="hint">ЛКМ: вращение • ПКМ: сдвиг • Колесо: зум<br/>WASD / Q / E (+Shift): полёт • Клик по дому: инспектор</div>
+  </div>
+
+  <div id="inspector" class="panel"></div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const wrap = document.getElementById('canvas-wrap');
+    const scene = new THREE.Scene();
+    const daySky = new THREE.Color(0x9bc4eb);
+    const eveSky = new THREE.Color(0x0d1528);
+    scene.background = daySky.clone();
+    scene.fog = new THREE.FogExp2(0xb2d2ef, 0.00038);
+
+    const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.5, 4000);
+    camera.position.set(165, 195, 310);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.12;
+    wrap.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.07;
+    controls.maxPolarAngle = Math.PI * 0.49;
+
+    // Procedural Sky Environment Map for glossy glass_modern reflections!
+    function buildSkyEnvMap() {
+      const pmrem = new THREE.PMREMGenerator(renderer);
+      const envScene = new THREE.Scene();
+      const skyGeo = new THREE.SphereGeometry(50, 16, 12);
+      const c = document.createElement('canvas'); c.width = 128; c.height = 64;
+      const ctx = c.getContext('2d');
+      const grad = ctx.createLinearGradient(0, 0, 0, 64);
+      grad.addColorStop(0.0, '#4f8fd6');
+      grad.addColorStop(0.48, '#b8dbf7');
+      grad.addColorStop(0.52, '#dce8f2');
+      grad.addColorStop(1.0, '#62735c');
+      ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 64);
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      envScene.add(new THREE.Mesh(skyGeo, new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide })));
+      const rt = pmrem.fromScene(envScene, 0.04);
+      pmrem.dispose();
+      return rt.texture;
+    }
+    const skyEnvMap = buildSkyEnvMap();
+
+    // Bright, crisp Teardown Daylight
+    const hemi = new THREE.HemisphereLight(0xe4f2ff, 0x7b8c74, 1.32);
+    scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xfff6e2, 1.92);
+    sun.position.set(290, 410, 220);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    sun.shadow.camera.left = -520; sun.shadow.camera.right = 520;
+    sun.shadow.camera.top = 520; sun.shadow.camera.bottom = -520;
+    sun.shadow.camera.near = 40; sun.shadow.camera.far = 1400;
+    sun.shadow.bias = -0.0005;
+    scene.add(sun);
+
+    const gTerrain = new THREE.Group();
+    const gBuildings = new THREE.Group();
+    const gTrees = new THREE.Group();
+    const gInfra = new THREE.Group();
+    const gBarriers = new THREE.Group();
+    const gPins = new THREE.Group();
+    const gEveningLights = new THREE.Group();
+    gEveningLights.visible = false;
+    scene.add(gTerrain, gBuildings, gTrees, gInfra, gBarriers, gPins, gEveningLights);
+
+    let baseElev = 0, terrainData = null, boundsM = null;
+    const facadeMaterials = [];
+
+    function hashStr(s) {
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+      return () => { h += 0x6D2B79F5; let t = Math.imul(h ^ (h >>> 15), 1 | h); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    }
+    function hexToRgb(hx) {
+      const s = (hx || '#d0cbc2').replace('#', '');
+      return [parseInt(s.slice(0, 2), 16) || 208, parseInt(s.slice(2, 4), 16) || 203, parseInt(s.slice(4, 6), 16) || 194];
+    }
+    function rgbStr(r, g, b, delta = 0) {
+      const c = (v) => Math.max(0, Math.min(255, Math.round(v + delta)));
+      return `rgb(${c(r)},${c(g)},${c(b)})`;
+    }
+
+    // === PROCEDURAL CLEAN LAWN/GROUND TEXTURE (replaces muddy satellite by default) ===
+    function makeProceduralGroundTex() {
+      const c = document.createElement('canvas'); c.width = 128; c.height = 128;
+      const ctx = c.getContext('2d');
+      const rand = hashStr('ground_koptevo');
+      ctx.fillStyle = '#89a870';
+      ctx.fillRect(0, 0, 128, 128);
+      for (let y = 0; y < 128; y += 2) {
+        for (let x = 0; x < 128; x += 2) {
+          const d = (rand() - 0.5) * 14;
+          ctx.fillStyle = rgbStr(137, 168, 112, d);
+          ctx.fillRect(x, y, 2, 2);
+        }
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(36, 36);
+      tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      return tex;
+    }
+
+    // === 5 DISTINCT ARCHITECTURAL CLASSES: PIXEL-ART TEXTURE + PBR MATERIAL ===
+    function makeFacadeMaterial(b) {
+      const rand = hashStr(b.id);
+      const sec = b.sections[0];
+      const levels = Math.max(1, sec.levels);
+      const aClass = b.passport.arch_class || 'brick_soviet';
+      const app = b.appearance;
+      const pri = hexToRgb(app.wall_primary_hex || app.facade_zones_hex.mid);
+      const bas = hexToRgb(app.base_hex || app.facade_zones_hex.base);
+      const acc = app.accent_hex ? hexToRgb(app.accent_hex) : null;
+
+      const texW = 96; // 12m repeating horizontally (8 px/m)
+      const pxPerFloor = 18;
+      const plinthH = aClass === 'glass_modern' ? 8 : Math.max(10, Math.min(20, Math.round(pxPerFloor * 0.85)));
+      const atticH = (aClass === 'panel_soviet' && levels >= 9) ? 10 : 0;
+      const texH = Math.min(380, levels * pxPerFloor + plinthH + atticH);
+
+      const cAlb = document.createElement('canvas'); cAlb.width = texW; cAlb.height = texH;
+      const ctx = cAlb.getContext('2d');
+      const cEmi = document.createElement('canvas'); cEmi.width = texW; cEmi.height = texH;
+      const ectx = cEmi.getContext('2d');
+      ectx.fillStyle = '#000000'; ectx.fillRect(0, 0, texW, texH);
+
+      const yPlinth = texH - plinthH;
+      const bodyH = yPlinth - atticH;
+      const floorStep = bodyH / levels;
+
+      // --- CLASS 4b: TRANSPORT HUB (MCC concourse / stations / pedestrian bridges: panoramic glass + light composite panels) ---
+      if (aClass === 'transport_hub') {
+        // Light silver-grey aluminum composite top & bottom fascia bands
+        ctx.fillStyle = '#dfe3e8';
+        ctx.fillRect(0, 0, texW, texH);
+        const bandTop = Math.max(8, Math.round(texH * 0.22));
+        const bandBot = Math.max(8, Math.round(texH * 0.22));
+        // Subtle composite panel joints on fascia
+        ctx.fillStyle = '#bfc6cf';
+        for (let bx = 0; bx < texW; bx += 16) {
+          ctx.fillRect(bx, 0, 1, bandTop);
+          ctx.fillRect(bx, texH - bandBot, 1, bandBot);
+        }
+        // Subtle red/accent MCC stripe on upper fascia
+        ctx.fillStyle = '#c83e3b';
+        ctx.fillRect(0, bandTop - 2, texW, 2);
+
+        // Tall continuous panoramic glazing band in the middle
+        const gTop = bandTop;
+        const gH = Math.max(10, texH - bandTop - bandBot);
+        for (let bx = 0; bx < texW; bx += 12) {
+          const tint = (rand() - 0.5) * 14;
+          ctx.fillStyle = rgbStr(86, 122, 154, tint);
+          ctx.fillRect(bx + 1, gTop + 1, 10, gH - 2);
+          // Sky reflection highlight
+          ctx.fillStyle = rgbStr(152, 192, 224, tint * 0.4);
+          ctx.fillRect(bx + 2, gTop + 2, 4, 3);
+          // Warm interior concourse light in Evening mode
+          ectx.fillStyle = '#ffebb5';
+          ectx.fillRect(bx + 2, gTop + 2, 8, gH - 4);
+        }
+        // Dark metallic mullions
+        ctx.fillStyle = '#36414d';
+        for (let bx = 0; bx < texW; bx += 12) ctx.fillRect(bx, gTop, 1, gH);
+        ctx.fillRect(0, gTop, texW, 1);
+        ctx.fillRect(0, gTop + gH - 1, texW, 1);
+      }
+
+      // --- CLASS 4: GLASS MODERN (curtain-wall glazing + metallic mullions) ---
+      else if (aClass === 'glass_modern') {
+        ctx.fillStyle = '#4f6d8a';
+        ctx.fillRect(0, 0, texW, texH);
+        for (let fl = 0; fl < levels; fl++) {
+          const yBot = Math.round(yPlinth - fl * floorStep);
+          const yTop = Math.round(yPlinth - (fl + 1) * floorStep);
+          const fh = Math.max(8, yBot - yTop);
+          // Glass panels with subtle blue-graphite variation
+          for (let bx = 0; bx < texW; bx += 12) {
+            const tint = (rand() - 0.5) * 18;
+            ctx.fillStyle = rgbStr(78, 112, 146, tint);
+            ctx.fillRect(bx + 1, yTop + 2, 10, fh - 3);
+            // Sky reflection highlight streak
+            ctx.fillStyle = rgbStr(135, 175, 210, tint * 0.5);
+            ctx.fillRect(bx + 2, yTop + 3, 4, 2);
+            if (rand() < 0.35) {
+              ectx.fillStyle = '#bfe3ff';
+              ectx.fillRect(bx + 2, yTop + 3, 8, fh - 5);
+            }
+          }
+          // Spandrel floor band
+          ctx.fillStyle = '#2d3b4a';
+          ctx.fillRect(0, yTop, texW, 2);
+        }
+        // Thin vertical metallic mullions
+        ctx.fillStyle = '#334150';
+        for (let bx = 0; bx < texW; bx += 12) ctx.fillRect(bx, 0, 1, yPlinth);
+        // Dark granite lobby plinth
+        ctx.fillStyle = '#3a424d';
+        ctx.fillRect(0, yPlinth, texW, plinthH);
+      }
+
+      // --- CLASS 1: BRICK HISTORIC / BRICK SOVIET (warm brick, high plinth, cornices, white frames) ---
+      else if (aClass === 'brick_historic' || aClass === 'brick_soviet') {
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2]);
+        ctx.fillRect(0, 0, texW, texH);
+        for (let y = 0; y < yPlinth; y += 2) {
+          const off = (y % 4 === 0) ? 0 : 2;
+          for (let x = 0; x < texW; x += 4) {
+            ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], (rand() - 0.5) * 20);
+            ctx.fillRect((x + off) % texW, y, 3, 2);
+          }
+        }
+        // High contrasting plinth + stone cornice
+        ctx.fillStyle = rgbStr(bas[0], bas[1], bas[2]);
+        ctx.fillRect(0, yPlinth, texW, plinthH);
+        for (let y = yPlinth; y < texH; y += 3) {
+          for (let x = 0; x < texW; x += 8) {
+            ctx.fillStyle = rgbStr(bas[0], bas[1], bas[2], (rand() - 0.5) * 14);
+            ctx.fillRect(x, y, 7, 2);
+          }
+        }
+        ctx.fillStyle = '#e8e2d5';
+        ctx.fillRect(0, yPlinth - 2, texW, 2);
+
+        const bays = 4, bayW = texW / bays;
+        for (let fl = 0; fl < levels; fl++) {
+          const yBot = Math.round(yPlinth - fl * floorStep);
+          const yTop = Math.round(yPlinth - (fl + 1) * floorStep);
+          const fh = Math.max(8, yBot - yTop);
+
+          // Horizontal decorative cornice / accent belt
+          if (fl === levels - 1) {
+            ctx.fillStyle = acc ? rgbStr(acc[0], acc[1], acc[2]) : '#ece6da';
+            ctx.fillRect(0, yTop, texW, 3);
+          } else if (acc && (fl === 0 || fl === levels - 2)) {
+            ctx.fillStyle = rgbStr(acc[0], acc[1], acc[2]);
+            ctx.fillRect(0, yTop, texW, 2);
+          } else if (fl === 0) {
+            ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], 22);
+            ctx.fillRect(0, yTop, texW, 2);
+          }
+
+          for (let bay = 0; bay < bays; bay++) {
+            const bx = Math.round(bay * bayW);
+            const winW = Math.round(bayW * 0.42);
+            const winH = Math.max(6, Math.round(fh * 0.58));
+            const wx = bx + Math.round((bayW - winW) * 0.5);
+            const wy = yTop + Math.round((fh - winH) * 0.42);
+
+            // Crisp white historic frame & lintel
+            ctx.fillStyle = '#f2ede2';
+            ctx.fillRect(wx - 1, wy - 2, winW + 2, winH + 3);
+            drawWindowInterior(ctx, ectx, wx, wy, winW, winH, rand, false);
+            ctx.fillStyle = '#ebe6dc';
+            ctx.fillRect(wx + Math.floor(winW / 2), wy, 1, winH);
+            ctx.fillRect(wx, wy + Math.floor(winH * 0.35), winW, 1);
+
+            // Balcony accent relief on residential upper floors
+            if (b.passport.balconies === 'balcony' && fl >= 1 && bay % 2 === 1) {
+              ctx.fillStyle = acc ? rgbStr(acc[0], acc[1], acc[2]) : rgbStr(bas[0], bas[1], bas[2], 12);
+              const bh = Math.max(4, Math.round(fh * 0.30));
+              ctx.fillRect(wx - 2, wy + winH - bh + 2, winW + 4, bh);
+              ctx.fillStyle = 'rgba(0,0,0,0.22)';
+              ctx.fillRect(wx - 2, wy + winH + 2, winW + 4, 1);
+            }
+          }
+        }
+      }
+
+      // --- CLASS 2: PANEL SOVIET (panel seams, pastel tile, recessed loggias, tech attic floor) ---
+      else if (aClass === 'panel_soviet') {
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2]);
+        ctx.fillRect(0, 0, texW, texH);
+        for (let y = 0; y < yPlinth; y += 3) {
+          for (let x = 0; x < texW; x += 3) {
+            ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], (rand() - 0.5) * 10);
+            ctx.fillRect(x, y, 3, 3);
+          }
+        }
+        // Crisp concrete panel vertical seams every 3m (24px)
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], -26);
+        for (let x = 0; x < texW; x += 24) ctx.fillRect(x, 0, 1, yPlinth);
+
+        // Technical attic floor at top (small square vent windows!)
+        if (atticH > 0) {
+          ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], -12);
+          ctx.fillRect(0, 0, texW, atticH);
+          ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], -30);
+          ctx.fillRect(0, atticH - 1, texW, 1);
+          for (let x = 6; x < texW; x += 24) {
+            ctx.fillStyle = '#333b45';
+            ctx.fillRect(x, 3, 6, 4);
+          }
+        }
+
+        // Plinth
+        ctx.fillStyle = rgbStr(bas[0], bas[1], bas[2]);
+        ctx.fillRect(0, yPlinth, texW, plinthH);
+
+        const bays = 4, bayW = texW / bays;
+        for (let fl = 0; fl < levels; fl++) {
+          const yBot = Math.round(yPlinth - fl * floorStep);
+          const yTop = Math.round(yPlinth - (fl + 1) * floorStep);
+          const fh = Math.max(8, yBot - yTop);
+          // Horizontal panel seam
+          ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], -24);
+          ctx.fillRect(0, yTop, texW, 1);
+
+          for (let bay = 0; bay < bays; bay++) {
+            const bx = Math.round(bay * bayW);
+            const isLoggia = (bay === 1 || bay === 3) && fl >= 1;
+            const winW = isLoggia ? Math.round(bayW * 0.72) : Math.round(bayW * 0.48);
+            const winH = Math.max(5, Math.round(fh * 0.54));
+            const wx = bx + Math.round((bayW - winW) * 0.5);
+            const wy = yTop + Math.round((fh - winH) * 0.36);
+
+            if (isLoggia) {
+              // Recessed dark shadow pocket + parapet wall
+              ctx.fillStyle = 'rgba(20, 28, 38, 0.45)';
+              ctx.fillRect(wx - 1, wy - 1, winW + 2, winH + 2);
+              drawWindowInterior(ctx, ectx, wx, wy, winW, winH, rand, false);
+              ctx.fillStyle = acc ? rgbStr(acc[0], acc[1], acc[2]) : rgbStr(pri[0], pri[1], pri[2], -14);
+              ctx.fillRect(wx - 1, wy + Math.round(winH * 0.62), winW + 2, Math.max(3, Math.round(fh * 0.35)));
+            } else {
+              ctx.fillStyle = '#dde1e6';
+              ctx.fillRect(wx - 1, wy - 1, winW + 2, winH + 2);
+              drawWindowInterior(ctx, ectx, wx, wy, winW, winH, rand, false);
+              ctx.fillStyle = '#d4d8de';
+              ctx.fillRect(wx + Math.floor(winW / 2), wy, 1, winH);
+            }
+          }
+        }
+      }
+
+      // --- CLASS 3: MODERN RESIDENTIAL (ventilated facade cassettes, dark frames, panoramic windows, AC baskets) ---
+      else if (aClass === 'modern_residential') {
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2]);
+        ctx.fillRect(0, 0, texW, texH);
+        // Clean large ventilated-facade cassette grid
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], -18);
+        for (let x = 0; x < texW; x += 16) ctx.fillRect(x, 0, 1, yPlinth);
+        for (let y = 0; y < yPlinth; y += 9) ctx.fillRect(0, y, texW, 1);
+
+        // Vertical accent stripe if accent_hex detected (or warm contrasting strip)
+        const stripCol = acc ? rgbStr(acc[0], acc[1], acc[2]) : rgbStr(pri[0], pri[1], pri[2], -30);
+        ctx.fillStyle = stripCol;
+        ctx.fillRect(0, 0, 16, yPlinth);
+
+        // Modern dark commercial plinth
+        ctx.fillStyle = rgbStr(bas[0], bas[1], bas[2], -10);
+        ctx.fillRect(0, yPlinth, texW, plinthH);
+
+        const bays = 3, bayW = texW / bays;
+        for (let fl = 0; fl < levels; fl++) {
+          const yBot = Math.round(yPlinth - fl * floorStep);
+          const yTop = Math.round(yPlinth - (fl + 1) * floorStep);
+          const fh = Math.max(8, yBot - yTop);
+          for (let bay = 0; bay < bays; bay++) {
+            const bx = Math.round(bay * bayW);
+            const winW = Math.round(bayW * 0.62);
+            const winH = Math.max(6, Math.round(fh * 0.66));
+            const wx = bx + Math.round((bayW - winW) * 0.5);
+            const wy = yTop + Math.round((fh - winH) * 0.38);
+
+            // Dark graphite aluminum frames
+            ctx.fillStyle = '#2b3038';
+            ctx.fillRect(wx - 1, wy - 1, winW + 2, winH + 2);
+            drawWindowInterior(ctx, ectx, wx, wy, winW, winH, rand, false);
+            ctx.fillStyle = '#2b3038';
+            ctx.fillRect(wx + Math.floor(winW / 2), wy, 1, winH);
+
+            // Small perforated AC basket next to window
+            ctx.fillStyle = acc ? rgbStr(acc[0], acc[1], acc[2], -15) : '#636973';
+            ctx.fillRect(wx + winW + 2, wy + winH - 5, 4, 4);
+          }
+        }
+      }
+
+      // --- CLASS 5: INDUSTRIAL / SERVICE (corrugated metal/concrete slabs, high ribbon windows, loading gates) ---
+      else {
+        ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2]);
+        ctx.fillRect(0, 0, texW, texH);
+        for (let x = 0; x < texW; x += 4) {
+          ctx.fillStyle = rgbStr(pri[0], pri[1], pri[2], (x % 8 === 0) ? -12 : 6);
+          ctx.fillRect(x, 0, 2, yPlinth);
+        }
+        ctx.fillStyle = rgbStr(bas[0], bas[1], bas[2]);
+        ctx.fillRect(0, yPlinth, texW, plinthH);
+
+        for (let fl = 0; fl < levels; fl++) {
+          const yBot = Math.round(yPlinth - fl * floorStep);
+          const yTop = Math.round(yPlinth - (fl + 1) * floorStep);
+          const fh = Math.max(8, yBot - yTop);
+          // High ribbon glazing near ceiling
+          const wy = yTop + 3;
+          const wh = Math.max(4, Math.round(fh * 0.34));
+          ctx.fillStyle = '#38414d';
+          ctx.fillRect(4, wy, texW - 8, wh);
+          ctx.fillStyle = '#536273';
+          for (let wx = 6; wx < texW - 8; wx += 14) {
+            ctx.fillRect(wx, wy + 1, 10, wh - 2);
+            if (rand() < 0.25) {
+              ectx.fillStyle = '#d9ecff';
+              ectx.fillRect(wx, wy + 1, 10, wh - 2);
+            }
+          }
+          // Ground floor technical loading gate
+          if (fl === 0) {
+            ctx.fillStyle = '#484e57';
+            ctx.fillRect(10, yBot - Math.round(fh * 0.62), 20, Math.round(fh * 0.62));
+            ctx.fillStyle = '#333840';
+            for (let gy = yBot - Math.round(fh * 0.58); gy < yBot; gy += 3) ctx.fillRect(10, gy, 20, 1);
+          }
+        }
+      }
+
+      const mapTex = new THREE.CanvasTexture(cAlb);
+      mapTex.colorSpace = THREE.SRGBColorSpace;
+      mapTex.wrapS = THREE.RepeatWrapping; mapTex.wrapT = THREE.ClampToEdgeWrapping;
+      mapTex.magFilter = THREE.NearestFilter; mapTex.minFilter = THREE.NearestFilter;
+      mapTex.generateMipmaps = false;
+
+      const emiTex = new THREE.CanvasTexture(cEmi);
+      emiTex.colorSpace = THREE.SRGBColorSpace;
+      emiTex.wrapS = THREE.RepeatWrapping; emiTex.wrapT = THREE.ClampToEdgeWrapping;
+      emiTex.magFilter = THREE.NearestFilter; emiTex.minFilter = THREE.NearestFilter;
+      emiTex.generateMipmaps = false;
+
+      // Distinct PBR roughness / metalness / envMap per architectural class!
+      const pbrByClass = {
+        brick_historic:     { roughness: 0.92, metalness: 0.02, envMap: null, envMapIntensity: 0 },
+        brick_soviet:       { roughness: 0.90, metalness: 0.03, envMap: null, envMapIntensity: 0 },
+        panel_soviet:       { roughness: 0.85, metalness: 0.05, envMap: null, envMapIntensity: 0 },
+        modern_residential: { roughness: 0.58, metalness: 0.14, envMap: skyEnvMap, envMapIntensity: 0.35 },
+        glass_modern:       { roughness: 0.14, metalness: 0.72, envMap: skyEnvMap, envMapIntensity: 1.25 },
+        transport_hub:      { roughness: 0.18, metalness: 0.62, envMap: skyEnvMap, envMapIntensity: 1.10 },
+        industrial_service: { roughness: 0.74, metalness: 0.24, envMap: skyEnvMap, envMapIntensity: 0.25 },
+      };
+      const pbr = pbrByClass[aClass] || pbrByClass.brick_soviet;
+
+      const mat = new THREE.MeshStandardMaterial({
+        map: mapTex,
+        emissive: new THREE.Color(0xffffff),
+        emissiveMap: emiTex,
+        emissiveIntensity: 0.05,
+        roughness: pbr.roughness,
+        metalness: pbr.metalness,
+        envMap: pbr.envMap,
+        envMapIntensity: pbr.envMapIntensity,
+      });
+      facadeMaterials.push(mat);
+      return mat;
+    }
+
+    function drawWindowInterior(ctx, ectx, wx, wy, winW, winH, rand, isInd) {
+      const rVal = rand();
+      if (!isInd && rVal < 0.34) {
+        ctx.fillStyle = '#3f5268';
+        ctx.fillRect(wx, wy, winW, winH);
+        ectx.fillStyle = rVal < 0.16 ? '#ffcc66' : '#ffe3a3';
+        ectx.fillRect(wx, wy, winW, winH);
+      } else if (rVal < 0.60) {
+        ctx.fillStyle = '#536880';
+        ctx.fillRect(wx, wy, winW, winH);
+        ctx.fillStyle = '#b4c0cf';
+        ctx.fillRect(wx, wy, Math.max(2, Math.round(winW * 0.35)), winH);
+      } else {
+        ctx.fillStyle = '#2d3f54';
+        ctx.fillRect(wx, wy, winW, winH);
+        ctx.fillStyle = '#4c6887';
+        ctx.fillRect(wx + 1, wy + 1, Math.max(2, Math.round(winW * 0.4)), 2);
+      }
+    }
+
+    // === PIXEL-ART ROOF TEXTURE ===
+    const roofTexCache = new Map();
+    function getRoofMaterial(roofHex, isPitched) {
+      const key = `${roofHex}_${isPitched}`;
+      if (roofTexCache.has(key)) return roofTexCache.get(key);
+      const rgb = hexToRgb(roofHex);
+      const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+      const ctx = c.getContext('2d');
+      const rand = hashStr(key);
+      ctx.fillStyle = rgbStr(rgb[0], rgb[1], rgb[2]);
+      ctx.fillRect(0, 0, 64, 64);
+      for (let y = 0; y < 64; y += 2) {
+        for (let x = 0; x < 64; x += 2) {
+          ctx.fillStyle = rgbStr(rgb[0], rgb[1], rgb[2], (rand() - 0.5) * 14);
+          ctx.fillRect(x, y, 2, 2);
+        }
+      }
+      if (isPitched) {
+        ctx.fillStyle = rgbStr(rgb[0], rgb[1], rgb[2], -18);
+        for (let x = 0; x < 64; x += 8) ctx.fillRect(x, 0, 1, 64);
+      }
+      const tex = new THREE.CanvasTexture(c);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.wrapS = THREE.RepeatWrapping; tex.wrapT = THREE.RepeatWrapping;
+      tex.magFilter = THREE.NearestFilter; tex.minFilter = THREE.NearestFilter;
+      tex.generateMipmaps = false;
+      const mat = new THREE.MeshStandardMaterial({ map: tex, roughness: isPitched ? 0.72 : 0.88, metalness: isPitched ? 0.14 : 0.05 });
+      roofTexCache.set(key, mat);
+      return mat;
+    }
+
+    function buildWallMesh(ring, yBottom, height, material, repeatWidthM = 12.0) {
+      const positions = [], uvs = [], indices = [];
+      let area2 = 0;
+      for (let i = 0; i < ring.length - 1; i++) area2 += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+      const pts = area2 < 0 ? [...ring].reverse() : ring;
+      let uAcc = 0, vIdx = 0;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+        const segLen = Math.hypot(x1 - x0, y1 - y0);
+        if (segLen < 0.05) continue;
+        const u0 = uAcc / repeatWidthM, u1 = (uAcc + segLen) / repeatWidthM;
+        uAcc += segLen;
+        positions.push(x0, yBottom, -y0, x1, yBottom, -y1, x1, yBottom + height, -y1, x0, yBottom + height, -y0);
+        uvs.push(u0, 0, u1, 0, u1, 1, u0, 1);
+        indices.push(vIdx, vIdx + 1, vIdx + 2, vIdx, vIdx + 2, vIdx + 3);
+        vIdx += 4;
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      geom.setIndex(indices);
+      geom.computeVertexNormals();
+      const mesh = new THREE.Mesh(geom, material);
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    // Protruding 3D balconies for brick residential buildings (authentic Soviet/Stalinka silhouette!)
+    function addBrickBalconies(bGroup, ring, groundY, height, levels, accentHex, baseHex) {
+      if (levels < 2) return;
+      let area2 = 0;
+      for (let i = 0; i < ring.length - 1; i++) area2 += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+      const pts = area2 < 0 ? [...ring].reverse() : ring;
+      const balMat = new THREE.MeshStandardMaterial({ color: accentHex || baseHex || '#8a5248', roughness: 0.88 });
+      const floorH = height / levels;
+      const balGeom = new THREE.BoxGeometry(2.6, 1.0, 0.85);
+
+      for (let i = 0; i < pts.length - 1; i++) {
+        const [x0, y0] = pts[i], [x1, y1] = pts[i + 1];
+        const segLen = Math.hypot(x1 - x0, y1 - y0);
+        if (segLen < 9.0) continue;
+        const dx = (x1 - x0) / segLen, dy = (y1 - y0) / segLen;
+        const nx = dy, ny = -dx; // outward normal for CCW ring
+        const rotY = Math.atan2(dy, dx);
+        const count = Math.min(5, Math.floor((segLen - 4.0) / 7.5));
+        for (let k = 0; k < count; k++) {
+          const t = (k + 0.5) / count;
+          const bx = x0 + (x1 - x0) * t + nx * 0.42;
+          const by = y0 + (y1 - y0) * t + ny * 0.42;
+          for (let fl = 1; fl < levels; fl++) {
+            const bm = new THREE.Mesh(balGeom, balMat);
+            bm.position.set(bx, groundY + fl * floorH + 0.65, -by);
+            bm.rotation.y = rotY;
+            bm.castShadow = true;
+            bGroup.add(bm);
+          }
+        }
+      }
+    }
+
+    function buildPitchedRoof(ring, yBase, roofMat) {
+      const group = new THREE.Group();
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      for (const [x, y] of ring) {
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+      }
+      const spanMin = Math.min(maxX - minX, maxY - minY);
+      const ridgeH = Math.min(3.8, Math.max(1.8, spanMin * 0.22));
+      let area2 = 0;
+      for (let i = 0; i < ring.length - 1; i++) area2 += ring[i][0] * ring[i + 1][1] - ring[i + 1][0] * ring[i][1];
+      const pts = (area2 < 0 ? [...ring].reverse() : ring).slice(0, -1);
+      if (pts.length < 3) return group;
+
+      let cx = 0, cy = 0;
+      for (const [x, y] of pts) { cx += x; cy += y; }
+      cx /= pts.length; cy /= pts.length;
+      const ridgePts = pts.map(([x, y]) => [x + (cx - x) * 0.42, y + (cy - y) * 0.42]);
+
+      const pos = [], uvs = [], idx = [];
+      let vi = 0;
+      for (let i = 0; i < pts.length; i++) {
+        const j = (i + 1) % pts.length;
+        const [x0, y0] = pts[i], [x1, y1] = pts[j];
+        const [rx0, ry0] = ridgePts[i], [rx1, ry1] = ridgePts[j];
+        const edgeLen = Math.hypot(x1 - x0, y1 - y0);
+        const slopeLen = Math.hypot(rx0 - x0, ry0 - y0, ridgeH);
+        pos.push(x0, yBase, -y0, x1, yBase, -y1, rx1, yBase + ridgeH, -ry1, rx0, yBase + ridgeH, -ry0);
+        uvs.push(0, 0, edgeLen / 6, 0, edgeLen / 6, slopeLen / 6, 0, slopeLen / 6);
+        idx.push(vi, vi + 1, vi + 2, vi, vi + 2, vi + 3);
+        vi += 4;
+      }
+      const slopeGeom = new THREE.BufferGeometry();
+      slopeGeom.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      slopeGeom.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      slopeGeom.setIndex(idx);
+      slopeGeom.computeVertexNormals();
+      const slopeMesh = new THREE.Mesh(slopeGeom, roofMat);
+      slopeMesh.castShadow = true; slopeMesh.receiveShadow = true;
+      group.add(slopeMesh);
+
+      const capGeom = new THREE.ShapeGeometry(makeShape([...ridgePts, ridgePts[0]]));
+      capGeom.rotateX(-Math.PI / 2);
+      const capMesh = new THREE.Mesh(capGeom, roofMat);
+      capMesh.position.y = yBase + ridgeH;
+      capMesh.castShadow = true; capMesh.receiveShadow = true;
+      group.add(capMesh);
+      return group;
+    }
+
+    function sampleHeight(x, y) {
+      const h = terrainData.heights_m;
+      const rows = h.length, cols = h[0].length;
+      const u = (x - boundsM.min_x) / Math.max(1e-6, boundsM.max_x - boundsM.min_x);
+      const v = (boundsM.max_y - y) / Math.max(1e-6, boundsM.max_y - boundsM.min_y);
+      const c = Math.max(0, Math.min(cols - 1.0001, u * (cols - 1)));
+      const r = Math.max(0, Math.min(rows - 1.0001, v * (rows - 1)));
+      const r0 = Math.floor(r), c0 = Math.floor(c);
+      const r1 = Math.min(r0 + 1, rows - 1), c1 = Math.min(c0 + 1, cols - 1);
+      const dr = r - r0, dc = c - c0;
+      const val = h[r0][c0]*(1-dr)*(1-dc) + h[r0][c1]*(1-dr)*dc + h[r1][c0]*dr*(1-dc) + h[r1][c1]*dr*dc;
+      return val - baseElev;
+    }
+
+    function makeShape(ring, holes = []) {
+      const shape = new THREE.Shape();
+      ring.forEach((pt, i) => { if (i === 0) shape.moveTo(pt[0], pt[1]); else shape.lineTo(pt[0], pt[1]); });
+      for (const h of holes) {
+        const path = new THREE.Path();
+        h.forEach((pt, i) => { if (i === 0) path.moveTo(pt[0], pt[1]); else path.lineTo(pt[0], pt[1]); });
+        shape.holes.push(path);
+      }
+      return shape;
+    }
+
+    function extrudeHorizontal(shape, depth, yBottom, material) {
+      const geom = new THREE.ExtrudeGeometry(shape, { depth, bevelEnabled: false });
+      geom.rotateX(-Math.PI / 2);
+      const mesh = new THREE.Mesh(geom, material);
+      mesh.position.y = yBottom;
+      mesh.castShadow = true; mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    function buildRibbon(coords, width, yOffset, material) {
+      if (coords.length < 2) return null;
+      const positions = [], indices = [];
+      const hw = width * 0.5;
+      for (let i = 0; i < coords.length; i++) {
+        const [x, y] = coords[i];
+        const prev = coords[Math.max(0, i - 1)];
+        const next = coords[Math.min(coords.length - 1, i + 1)];
+        let dx = next[0] - prev[0], dy = next[1] - prev[1];
+        const len = Math.hypot(dx, dy) || 1;
+        dx /= len; dy /= len;
+        const nx = -dy * hw, ny = dx * hw;
+        const zL = sampleHeight(x + nx, y + ny) + yOffset;
+        const zR = sampleHeight(x - nx, y - ny) + yOffset;
+        positions.push(x + nx, zL, -(y + ny), x - nx, zR, -(y - ny));
+        if (i > 0) { const b = (i - 1) * 2; indices.push(b, b + 1, b + 2, b + 1, b + 3, b + 2); }
+      }
+      const geom = new THREE.BufferGeometry();
+      geom.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      geom.setIndex(indices);
+      geom.computeVertexNormals();
+      const mesh = new THREE.Mesh(geom, material);
+      mesh.receiveShadow = true;
+      return mesh;
+    }
+
+    function setTimeOfDay(mode) {
+      const isEve = mode === 'evening';
+      document.getElementById('btn-day').classList.toggle('active', !isEve);
+      document.getElementById('btn-evening').classList.toggle('active', isEve);
+      if (isEve) {
+        scene.background = eveSky.clone();
+        scene.fog.color.setHex(0x0d1528);
+        scene.fog.density = 0.00072;
+        sun.color.setHex(0x6e8eff);
+        sun.intensity = 0.48;
+        sun.position.set(-220, 260, -180);
+        hemi.color.setHex(0x435b8c);
+        hemi.groundColor.setHex(0x171d29);
+        hemi.intensity = 0.58;
+        renderer.toneMappingExposure = 1.15;
+        gEveningLights.visible = true;
+        for (const m of facadeMaterials) m.emissiveIntensity = 1.3;
+      } else {
+        scene.background = daySky.clone();
+        scene.fog.color.setHex(0xb2d2ef);
+        scene.fog.density = 0.00038;
+        sun.color.setHex(0xfff6e2);
+        sun.intensity = 1.92;
+        sun.position.set(290, 410, 220);
+        hemi.color.setHex(0xe4f2ff);
+        hemi.groundColor.setHex(0x7b8c74);
+        hemi.intensity = 1.32;
+        renderer.toneMappingExposure = 1.12;
+        gEveningLights.visible = false;
+        for (const m of facadeMaterials) m.emissiveIntensity = 0.05;
+      }
+    }
+    document.getElementById('btn-day').onclick = () => setTimeOfDay('day');
+    document.getElementById('btn-evening').onclick = () => setTimeOfDay('evening');
+
+    const pickableBuildings = [];
+    let highlightBox = null;
+
+    async function init() {
+      const resp = await fetch('../output/koptevo_tile.json?v=' + Date.now());
+      if (!resp.ok) throw new Error('Не найден ../output/koptevo_tile.json');
+      const tile = await resp.json();
+      terrainData = tile.terrain;
+      boundsM = tile.bounds_m;
+      baseElev = terrainData.base_elevation_m;
+
+      document.getElementById('tile-subtitle').textContent =
+        `${tile.tile_id} • ${boundsM.width_m}×${boundsM.height_m} м • ΔH ${(terrainData.elevation_max_m - terrainData.elevation_min_m).toFixed(1)} м`;
+
+      // 1. CLEAN PROCEDURAL GROUND BY DEFAULT (satellite optional debug checkbox)
+      const rows = terrainData.heights_m.length, cols = terrainData.heights_m[0].length;
+      const tGeom = new THREE.PlaneGeometry(boundsM.width_m, boundsM.height_m, cols - 1, rows - 1);
+      tGeom.rotateX(-Math.PI / 2);
+      const pos = tGeom.attributes.position;
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          pos.setY(r * cols + c, terrainData.heights_m[r][c] - baseElev);
+        }
+      }
+      tGeom.computeVertexNormals();
+
+      const matProcGround = new THREE.MeshStandardMaterial({ map: makeProceduralGroundTex(), roughness: 0.96, metalness: 0.0 });
+      const texLoader = new THREE.TextureLoader();
+      const satTex = await new Promise((res) =>
+        texLoader.load(`../output/${terrainData.satellite_texture}`, (t) => { t.colorSpace = THREE.SRGBColorSpace; res(t); }, undefined, () => res(null))
+      );
+      const matSat = new THREE.MeshStandardMaterial({ map: satTex, roughness: 0.95 });
+      const terrainMesh = new THREE.Mesh(tGeom, matProcGround);
+      terrainMesh.receiveShadow = true;
+      terrainMesh.position.set((boundsM.min_x + boundsM.max_x) / 2, 0, -(boundsM.min_y + boundsM.max_y) / 2);
+      gTerrain.add(terrainMesh);
+      document.getElementById('chk-sat').onchange = (e) => { terrainMesh.material = (e.target.checked && satTex) ? matSat : matProcGround; };
+
+      // 2. BUILDINGS (5 Architectural Classes)
+      const matSkirt = new THREE.MeshStandardMaterial({ color: 0x525760, roughness: 0.95 });
+      const matSuper = new THREE.MeshStandardMaterial({ color: 0x767b82, roughness: 0.9 });
+      const glowOrbGeom = new THREE.SphereGeometry(0.55, 6, 6);
+      const glowOrbMat = new THREE.MeshBasicMaterial({ color: 0xffcc66 });
+
+      for (const b of tile.buildings) {
+        const bGroup = new THREE.Group();
+        bGroup.userData.building = b;
+        const shape = makeShape(b.footprint_m, b.holes_m || []);
+        const sec = b.sections[0];
+        const H = sec.height_m;
+        const baseM = sec.base_m || 0;
+        const groundY = b.ground_elevation_m - baseElev;
+        const wallBaseY = groundY + baseM;
+        const skirt = b.foundation_skirt_m;
+        const aClass = b.passport.arch_class || 'brick_soviet';
+
+        if (baseM > 0) {
+          // Elevated concourse/bridge: NO foundation skirt! Clean underside soffit + thin support piers outside tracks
+          const soffitMat = new THREE.MeshStandardMaterial({ color: 0xb0b6bf, roughness: 0.85, side: THREE.DoubleSide });
+          const soffitGeom = new THREE.ShapeGeometry(shape);
+          soffitGeom.rotateX(-Math.PI / 2);
+          const soffit = new THREE.Mesh(soffitGeom, soffitMat);
+          soffit.position.y = wallBaseY;
+          bGroup.add(soffit);
+
+          const pierMat = new THREE.MeshStandardMaterial({ color: 0x9aa2ad, roughness: 0.9 });
+          for (const [px, py] of (b.support_pillars_m || [])) {
+            const pGround = sampleHeight(px, py);
+            const pH = Math.max(1.0, wallBaseY - pGround + 0.4);
+            const pier = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.55, pH, 8), pierMat);
+            pier.position.set(px, pGround + pH * 0.5 - 0.2, -py);
+            pier.castShadow = true; pier.receiveShadow = true;
+            bGroup.add(pier);
+          }
+        } else {
+          bGroup.add(extrudeHorizontal(shape, skirt, groundY - skirt, matSkirt));
+        }
+
+        const wallMat = makeFacadeMaterial(b);
+        bGroup.add(buildWallMesh(b.footprint_m, wallBaseY, H, wallMat, 12.0));
+        for (const hole of (b.holes_m || [])) bGroup.add(buildWallMesh(hole, wallBaseY, H, wallMat, 12.0));
+
+        // 3D protruding balconies on brick residential houses
+        if ((aClass === 'brick_soviet' || aClass === 'brick_historic') && b.passport.balconies === 'balcony' && b.area_m2 > 140) {
+          addBrickBalconies(bGroup, b.footprint_m, wallBaseY, H, sec.levels, b.appearance.accent_hex, b.appearance.base_hex);
+        }
+
+        // Roof
+        const isPitched = ['gabled', 'hipped', 'pyramidal', 'dome'].includes(b.appearance.roof_shape);
+        const roofMat = getRoofMaterial(b.appearance.roof_hex, isPitched);
+        if (isPitched && (b.holes_m || []).length === 0) {
+          bGroup.add(buildPitchedRoof(b.footprint_m, wallBaseY + H, roofMat));
+        } else {
+          bGroup.add(extrudeHorizontal(shape, 0.35, wallBaseY + H, roofMat));
+          if ((b.appearance.roof_superstructure || aClass === 'panel_soviet') && baseM === 0 && (b.area_m2 || 0) > 160) {
+            const [cx, cy] = b.centroid_m;
+            const sw = Math.min(8.5, Math.sqrt(b.area_m2) * 0.22);
+            const sBox = new THREE.Mesh(new THREE.BoxGeometry(sw, 2.4, sw * 0.7), matSuper);
+            sBox.position.set(cx, wallBaseY + H + 1.5, -cy);
+            sBox.castShadow = true;
+            bGroup.add(sBox);
+          }
+        }
+
+        bGroup.traverse((obj) => { if (obj.isMesh) { obj.userData.buildingGroup = bGroup; pickableBuildings.push(obj); } });
+        gBuildings.add(bGroup);
+
+        for (const ent of (b.entrances || [])) {
+          const ey = sampleHeight(ent.x_m, ent.y_m);
+          const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 2.0, 8), new THREE.MeshBasicMaterial({ color: 0x00e5ff }));
+          pin.position.set(ent.x_m, ey + 1.0, -ent.y_m);
+          gPins.add(pin);
+          const orb = new THREE.Mesh(glowOrbGeom, glowOrbMat);
+          orb.position.set(ent.x_m, ey + 2.6, -ent.y_m);
+          gEveningLights.add(orb);
+        }
+      }
+
+      // 3. ROADS (with dashed white markings on major streets), SIDEWALKS, RAILWAYS, TRAM LOOP
+      const mkRoadMat = (hex) => new THREE.MeshStandardMaterial({ color: hex, roughness: 0.94, polygonOffset: true, polygonOffsetFactor: -1 });
+      const roadMats = {
+        primary: mkRoadMat(0x363b44),
+        secondary: mkRoadMat(0x3c414b),
+        tertiary: mkRoadMat(0x454b56),
+        residential: mkRoadMat(0x525864),
+        service: mkRoadMat(0x636975),
+        footway: mkRoadMat(0xc4c0b6),
+        steps: mkRoadMat(0xd4c8b4),
+        cycleway: mkRoadMat(0x6b9478),
+      };
+      const matMarking = new THREE.MeshBasicMaterial({ color: 0xe6e9ef, polygonOffset: true, polygonOffsetFactor: -2 });
+
+      for (const rd of tile.environment.roads) {
+        const isFoot = rd.kind === 'footway' || rd.kind === 'steps' || rd.kind === 'path';
+        const elevOff = (rd.bridge ? Math.max(1, rd.layer) * 4.2 : 0) + (isFoot ? 0.24 : 0.18);
+        const m = buildRibbon(rd.coords_m, rd.width_m, elevOff, roadMats[rd.kind] || roadMats.service);
+        if (m) gInfra.add(m);
+
+        // Subtle centerline road marking on major streets
+        if (['primary', 'secondary', 'tertiary'].includes(rd.kind)) {
+          const mark = buildRibbon(rd.coords_m, 0.24, elevOff + 0.04, matMarking);
+          if (mark) gInfra.add(mark);
+        }
+      }
+
+      const matRail = new THREE.MeshStandardMaterial({ color: 0x7a6b5c, roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -1 });
+      const matTram = new THREE.MeshStandardMaterial({ color: 0xe87b35, roughness: 0.62, metalness: 0.32, polygonOffset: true, polygonOffsetFactor: -2 });
+      for (const rw of tile.environment.railways) {
+        const isTram = rw.kind === 'tram';
+        const elevOff = (rw.bridge ? Math.max(1, rw.layer) * 4.5 : 0) + (isTram ? 0.30 : 0.26);
+        const m = buildRibbon(rw.coords_m, isTram ? 1.9 : 2.8, elevOff, isTram ? matTram : matRail);
+        if (m) gInfra.add(m);
+      }
+
+      const matPlat = new THREE.MeshStandardMaterial({ color: 0xc5cbd4, roughness: 0.85 });
+      for (const pl of tile.environment.platforms) {
+        const sh = makeShape(pl.polygon_m);
+        gInfra.add(extrudeHorizontal(sh, 1.1, sampleHeight(pl.polygon_m[0][0], pl.polygon_m[0][1]), matPlat));
+      }
+
+      // 4. GREEN PARK POLYGONS, WATER, PLAYGROUNDS & BARRIERS
+      const matPark = new THREE.MeshStandardMaterial({ color: 0x729958, roughness: 0.96, polygonOffset: true, polygonOffsetFactor: 1 });
+      for (const ga of (tile.environment.green_areas || [])) {
+        const sh = makeShape(ga.polygon_m);
+        const z = sampleHeight(ga.polygon_m[0][0], ga.polygon_m[0][1]);
+        const gm = extrudeHorizontal(sh, 0.08, z + 0.03, matPark);
+        gm.castShadow = false;
+        gBarriers.add(gm);
+      }
+
+      const matWater = new THREE.MeshStandardMaterial({ color: 0x3b82b5, roughness: 0.16, metalness: 0.22, envMap: skyEnvMap, envMapIntensity: 0.9 });
+      for (const w of tile.environment.water) {
+        const sh = makeShape(w.polygon_m);
+        gBarriers.add(extrudeHorizontal(sh, 0.22, sampleHeight(w.polygon_m[0][0], w.polygon_m[0][1]) + 0.06, matWater));
+      }
+
+      const matPlay = new THREE.MeshStandardMaterial({ color: 0xd47d53, roughness: 0.9 });
+      for (const pg of tile.environment.playgrounds) {
+        const sh = makeShape(pg.polygon_m);
+        gBarriers.add(extrudeHorizontal(sh, 0.22, sampleHeight(pg.polygon_m[0][0], pg.polygon_m[0][1]) + 0.10, matPlay));
+      }
+
+      const matFence = new THREE.MeshStandardMaterial({ color: 0x626b78, roughness: 0.85 });
+      for (const br of tile.environment.barriers) {
+        for (let i = 0; i < br.coords_m.length - 1; i++) {
+          const [x0, y0] = br.coords_m[i], [x1, y1] = br.coords_m[i + 1];
+          const len = Math.hypot(x1 - x0, y1 - y0);
+          if (len < 0.4) continue;
+          const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+          const wall = new THREE.Mesh(new THREE.BoxGeometry(len, br.height_m, 0.22), matFence);
+          wall.position.set(mx, sampleHeight(mx, my) + br.height_m / 2, -my);
+          wall.rotation.y = Math.atan2(y1 - y0, x1 - x0);
+          gBarriers.add(wall);
+        }
+      }
+
+      for (const sf of (tile.environment.street_furniture || [])) {
+        const gy = sf.ground_z_m - baseElev;
+        if (sf.kind === 'tram_stop' || sf.kind === 'bus_stop') {
+          const pin = new THREE.Mesh(new THREE.BoxGeometry(1.4, 2.8, 1.4), new THREE.MeshBasicMaterial({ color: sf.kind === 'tram_stop' ? 0xff9f1c : 0x38bdf8 }));
+          pin.position.set(sf.x, gy + 1.4, -sf.y);
+          gPins.add(pin);
+        } else if (sf.kind === 'street_lamp') {
+          const orb = new THREE.Mesh(glowOrbGeom, glowOrbMat);
+          orb.position.set(sf.x, gy + 5.5, -sf.y);
+          gEveningLights.add(orb);
+        }
+      }
+
+      // 5. STYLIZED VOXEL-CLUSTERED TREES (3 vibrant summer green shades via InstancedMesh!)
+      const trees = tile.environment.trees || [];
+      if (trees.length > 0) {
+        const trunks = new THREE.InstancedMesh(new THREE.BoxGeometry(0.45, 1.0, 0.45), new THREE.MeshStandardMaterial({ color: 0x6b4f39, roughness: 0.95 }), trees.length);
+        // 3 voxel-cluster boxes per tree for crisp Teardown foliage look
+        const crownA = new THREE.InstancedMesh(new THREE.BoxGeometry(1.5, 1.25, 1.5), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }), trees.length);
+        const crownB = new THREE.InstancedMesh(new THREE.BoxGeometry(1.15, 1.05, 1.15), new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.88 }), trees.length);
+        crownA.castShadow = true; crownA.receiveShadow = true;
+        crownB.castShadow = true; crownB.receiveShadow = true;
+
+        const palette = [new THREE.Color(0x4f913f), new THREE.Color(0x63ab4c), new THREE.Color(0x3f7d35)];
+        const dummy = new THREE.Object3D();
+        trees.forEach((tr, i) => {
+          const gy = tr.ground_z_m !== undefined ? tr.ground_z_m - baseElev : sampleHeight(tr.x_m, tr.y_m);
+          const trunkH = tr.height_m * 0.42;
+          dummy.position.set(tr.x_m, gy + trunkH * 0.5, -tr.y_m);
+          dummy.scale.set(1, trunkH, 1); dummy.rotation.set(0, 0, 0); dummy.updateMatrix();
+          trunks.setMatrixAt(i, dummy.matrix);
+
+          const cr = tr.crown_radius_m * 0.88;
+          const yaw = (i * 0.618) * Math.PI * 2;
+          dummy.position.set(tr.x_m, gy + trunkH + cr * 0.52, -tr.y_m);
+          dummy.scale.set(cr, cr * 0.85, cr); dummy.rotation.set(0, yaw, 0); dummy.updateMatrix();
+          crownA.setMatrixAt(i, dummy.matrix);
+          crownA.setColorAt(i, palette[i % 3]);
+
+          dummy.position.set(tr.x_m + Math.cos(yaw) * cr * 0.22, gy + trunkH + cr * 1.12, -tr.y_m + Math.sin(yaw) * cr * 0.22);
+          dummy.scale.set(cr * 0.9, cr * 0.78, cr * 0.9); dummy.rotation.set(0, yaw + 0.5, 0); dummy.updateMatrix();
+          crownB.setMatrixAt(i, dummy.matrix);
+          crownB.setColorAt(i, palette[(i + 1) % 3]);
+        });
+        gTrees.add(trunks, crownA, crownB);
+      }
+
+      document.getElementById('chk-bld').onchange = (e) => gBuildings.visible = e.target.checked;
+      document.getElementById('chk-trees').onchange = (e) => gTrees.visible = e.target.checked;
+      document.getElementById('chk-infra').onchange = (e) => gInfra.visible = e.target.checked;
+      document.getElementById('chk-barriers').onchange = (e) => gBarriers.visible = e.target.checked;
+      document.getElementById('chk-pins').onchange = (e) => gPins.visible = e.target.checked;
+
+      const st = tile.stats;
+      const yp = st.facade_sources.yandex_pano || 0, osmf = st.facade_sources.osm || 0, fbf = st.facade_sources.archetype_fallback || 0;
+      document.getElementById('stats-box').innerHTML =
+        `Зданий: <b>${st.buildings_total}</b> | Деревьев: <b>${st.trees_total}</b><br/>` +
+        `Фасады: Панорамы <b>${yp}</b> • OSM <b>${osmf}</b> • Фолбэк <b>${fbf}</b><br/>` +
+        `Акценты: <b>${st.accent_detected_count || 0}</b> | Крыши CV: <b>${st.roof_sources.sat_cv || 0}</b>`;
+
+      document.getElementById('loading').style.display = 'none';
+    }
+
+    const raycaster = new THREE.Raycaster(), pointer = new THREE.Vector2();
+    let downPos = null;
+    renderer.domElement.addEventListener('pointerdown', (e) => { downPos = { x: e.clientX, y: e.clientY }; });
+    renderer.domElement.addEventListener('pointerup', (e) => {
+      if (!downPos || Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 5) return;
+      pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(pickableBuildings, false);
+      if (!hits.length) {
+        document.getElementById('inspector').style.display = 'none';
+        if (highlightBox) { scene.remove(highlightBox); highlightBox = null; }
+        return;
+      }
+      showInspector(hits[0].object.userData.buildingGroup);
+    });
+
+    function badge(src) {
+      const cls = src === 'yandex_pano' ? 'pano' : src === 'sat_cv' ? 'sat' : src === 'osm' ? 'osm' : 'fb';
+      return `<span class="badge ${cls}">${src}</span>`;
+    }
+
+    function showInspector(grp) {
+      if (highlightBox) scene.remove(highlightBox);
+      highlightBox = new THREE.BoxHelper(grp, 0x38bdf8);
+      scene.add(highlightBox);
+      const b = grp.userData.building;
+      const p = b.passport, a = b.appearance, s = b.sections[0], fm = a.facade_meta || {};
+      const el = document.getElementById('inspector');
+      el.style.display = 'block';
+      el.innerHTML = `
+        <h2>${b.address || b.name || b.building_type}</h2>
+        <div class="id-line">${b.id} • ${b.building_type} • ${b.area_m2} м²</div>
+        <div class="kv"><span class="k">Арх. класс</span><span class="v"><b>${p.arch_class || '—'}</b></span></div>
+        <div class="kv"><span class="k">Этажей / Высота</span><span class="v">${s.levels} эт. / ${s.height_m} м${s.base_m > 0 ? ` (+${s.base_m} м отрыв)` : ''} (${s.levels_source})</span></div>
+        <div class="kv"><span class="k">Год / Серия</span><span class="v">${p.year || '—'} / ${p.series || '—'}</span></div>
+        <div class="kv"><span class="k">Материал стен</span><span class="v">${p.wall_material || '—'}</span></div>
+
+        <div class="section-title">Крыша</div>
+        <div class="swatch-row">
+          <div class="swatch" style="background:${a.roof_hex}"></div>
+          <span><b>${a.roof_hex}</b> • ${a.roof_shape}</span>
+          ${badge(a.roof_source)}
+        </div>
+
+        <div class="section-title">Палитра фасада ${badge(a.facade_source)}</div>
+        <div class="swatch-row"><div class="swatch" style="background:${a.wall_primary_hex}"></div><span style="width:72px;color:#9aa7bc">PRIMARY</span><b>${a.wall_primary_hex}</b></div>
+        <div class="swatch-row"><div class="swatch" style="background:${a.base_hex}"></div><span style="width:72px;color:#9aa7bc">BASE</span><b>${a.base_hex}</b></div>
+        <div class="swatch-row"><div class="swatch" style="background:${a.accent_hex || '#222630'}"></div><span style="width:72px;color:#9aa7bc">ACCENT</span><b>${a.accent_hex || 'нет'}</b></div>
+        <div class="kv"><span class="k">Confidence / Score</span><span class="v">${a.confidence.facade}${fm.view_score ? ` (score ${fm.view_score})` : ''}</span></div>
+        ${fm.dist_m ? `<div class="kv"><span class="k">Панорама</span><span class="v">${fm.dist_m} м • тень ${(fm.shadow_ratio*100).toFixed(0)}% • листва ${((fm.center_veg_ratio||0)*100).toFixed(0)}%</span></div>` : ''}
+        ${fm.pano_fallback_reason ? `<div class="kv"><span class="k">Причина фолбэка</span><span class="v">${fm.pano_fallback_reason}</span></div>` : ''}
+      `;
+    }
+
+    const keys = {};
+    window.addEventListener('keydown', (e) => keys[e.code] = true);
+    window.addEventListener('keyup', (e) => keys[e.code] = false);
+    const fwd = new THREE.Vector3(), right = new THREE.Vector3();
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      const spd = keys['ShiftLeft'] ? 4.5 : 1.8;
+      camera.getWorldDirection(fwd); fwd.y = 0; fwd.normalize();
+      right.crossVectors(fwd, camera.up).normalize();
+      const move = new THREE.Vector3();
+      if (keys['KeyW']) move.add(fwd);
+      if (keys['KeyS']) move.sub(fwd);
+      if (keys['KeyD']) move.add(right);
+      if (keys['KeyA']) move.sub(right);
+      if (keys['KeyE']) move.y += 1;
+      if (keys['KeyQ']) move.y -= 1;
+      if (move.lengthSq() > 0) { move.multiplyScalar(spd); camera.position.add(move); controls.target.add(move); }
+      controls.update();
+      renderer.render(scene, camera);
+    }
+
+    init().catch((err) => { document.getElementById('loading').textContent = 'Ошибка: ' + err.message; });
+    animate();
+  </script>
+</body>
+</html>

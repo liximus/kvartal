@@ -1,0 +1,124 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("com.chaquo.python")
+}
+
+val repoRoot = rootProject.projectDir.resolve("../..").canonicalFile
+val generatedPythonDir = layout.buildDirectory.dir("generated/kvartaly/python")
+
+val syncAppSources by tasks.registering(Copy::class) {
+    into(generatedPythonDir)
+
+    from(repoRoot.resolve("data_core")) {
+        into("data_core")
+        exclude("**/__pycache__/**", "*.pyc")
+    }
+    from(repoRoot.resolve("vision")) {
+        into("vision")
+        include("__init__.py", "trees_sat.py")
+    }
+    from(repoRoot.resolve("debug_renderer")) {
+        into("debug_renderer")
+    }
+    doLast {
+        val pkgInit = generatedPythonDir.get().file("debug_renderer/__init__.py").asFile
+        pkgInit.parentFile.mkdirs()
+        if (!pkgInit.exists()) {
+            pkgInit.writeText("")
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(syncAppSources)
+}
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("PythonSources") }.configureEach {
+    dependsOn(syncAppSources)
+}
+tasks.matching { it.name.startsWith("generate") && it.name.endsWith("PythonRequirementsAssets") }.configureEach {
+    doFirst {
+        val customGeos = file("prebuilt/arm64-v8a/libgeos_c.so")
+        if (customGeos.exists()) {
+            val pipDir = layout.buildDirectory.dir("python/pip").get().asFile
+            pipDir.walkTopDown()
+                .filter { it.isFile && it.name == "libgeos_c.so" }
+                .forEach { target ->
+                    customGeos.copyTo(target, overwrite = true)
+                    logger.lifecycle("Overrode Chaquopy libgeos_c.so with GEOS 3.12.2: ${target}")
+                }
+        }
+    }
+}
+
+android {
+    namespace = "com.kvartaly.app"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.kvartaly.app"
+        minSdk = 26
+        targetSdk = 34
+        versionCode = 1
+        versionName = "0.1.0"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.10"
+        val localProps = java.util.Properties().apply {
+            val f = rootProject.file("local.properties")
+            if (f.isFile) f.inputStream().use { load(it) }
+        }
+        val customPython = System.getenv("BUILD_PYTHON") ?: localProps.getProperty("python.dir")
+        if (!customPython.isNullOrBlank()) {
+            buildPython(customPython)
+        }
+        extractPackages("debug_renderer")
+        pip {
+            install("requests")
+            install("numpy")
+            install("pillow")
+            install("shapely==1.8.5")
+            install("pyproj")
+            install("opencv-python-headless==4.5.1.48")
+            install("beautifulsoup4")
+            install("lxml")
+            install("socksio")
+        }
+    }
+    sourceSets {
+        getByName("main") {
+            srcDir(generatedPythonDir)
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+}

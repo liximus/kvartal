@@ -1,0 +1,574 @@
+from __future__ import annotations
+
+import hashlib
+from typing import Any
+
+import cv2
+import numpy as np
+from shapely.geometry import LineString, Point, Polygon
+from shapely.ops import unary_union
+
+from data_core.fetchers.sat_esri import SatelliteImage
+
+
+def _poly_m_to_sat_pts(poly: Polygon, sat: SatelliteImage) -> np.ndarray:
+    return np.round(np.array([sat.m_to_px(x, y) for x, y in poly.exterior.coords])).astype(np.int32)
+
+
+def estimate_satellite_parallax(
+    sat: SatelliteImage,
+    osm_data: dict[str, Any],
+    max_shift_m: float = 4.5,
+) -> tuple[float, float]:
+    """Auto-compensates Esri z18 satellite parallax/registration offset (dx_m, dy_m)
+    by cross-correlating OSM building perimeter contours against Sobel roof gradients on the satellite image.
+    Returns (dx_m, dy_m) where satellite features appear shifted by (+dx_m, +dy_m) relative to OSM.
+    """
+    H, W = sat.rgb.shape[:2]
+    m_per_px = sat.m_per_px
+    max_px = max(2, int(round(max_shift_m / m_per_px)))
+
+    gray = cv2.cvtColor(sat.rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad = np.hypot(gx, gy)
+    grad = cv2.GaussianBlur(grad, (5, 5), 1.2)
+
+    # Render OSM building outlines onto a binary mask
+    outline = np.zeros((H, W), dtype=np.float32)
+    for b in osm_data["buildings"]:
+        poly = b.get("poly_m")
+        if poly is None or poly.area < 30.0:
+            continue
+        pts = _poly_m_to_sat_pts(poly, sat)
+        if len(pts) >= 3:
+            cv2.polylines(outline, [pts], True, 1.0, thickness=2)
+
+    if np.sum(outline) < 50.0:
+        return 0.0, 0.0
+
+    # Downsample 2x for fast, noise-resistant phase/template correlation
+    s_grad = cv2.resize(grad, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+    s_out = cv2.resize(outline, (W // 2, H // 2), interpolation=cv2.INTER_AREA)
+    mp = max(1, max_px // 2)
+
+    best_score = -1.0
+    best_dx_px, best_dy_px = 0, 0
+    sh, sw = s_grad.shape
+    core = s_out[mp:sh - mp, mp:sw - mp]
+    for dy in range(-mp, mp + 1):
+        for dx in range(-mp, mp + 1):
+            patch = s_grad[mp + dy:sh - mp + dy, mp + dx:sw - mp + dx]
+            sc = float(np.sum(core * patch))
+            if sc > best_score:
+                best_score = sc
+                best_dx_px = dx * 2
+                best_dy_px = dy * 2
+
+    if best_score <= 0:
+        return 0., 0.
+    mx, my = sat.px_to_m(W/2, H/2)
+    tx, ty = sat.px_to_m(W/2 + best_dx_px, H/2 + best_dy_px)
+    dx_m, dy_m = round(tx - mx, 2), round(ty - my, 2)
+    return dx_m, dy_m
+
+
+def sample_roof_colors_with_parallax(
+    sat: SatelliteImage,
+    buildings: list[dict[str, Any]],
+    parallax_dx_m: float,
+    parallax_dy_m: float,
+) -> dict[str, str]:
+    """Samples realistic roof hex colors from Esri z18 with inverse parallax compensation."""
+    H, W = sat.rgb.shape[:2]
+    roof_colors: dict[str, str] = {}
+    for b in buildings:
+        bid = b["id"]
+        ring = b.get("footprint_m") or []
+        if len(ring) < 3:
+            continue
+        # Shift footprint by (+parallax) to align with where roof appears in satellite pixels
+        pts = np.round(
+            np.array([sat.m_to_px(p[0] + parallax_dx_m, p[1] + parallax_dy_m) for p in ring])
+        ).astype(np.int32)
+        # Small local bounding boxes instead of allocating a full-resolution mask per house.
+        x0, y0 = np.maximum(pts.min(axis=0) - 4, 0)
+        x1, y1 = np.minimum(pts.max(axis=0) + 5, (W, H))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        mask = np.zeros((y1-y0, x1-x0), dtype=np.uint8)
+        offset = np.array([x0, y0], dtype=np.int32)
+        cv2.fillPoly(mask, [pts - offset], 255)
+        for hole in b.get("holes_m", []):
+            inner = np.rint([sat.m_to_px(x+parallax_dx_m, y+parallax_dy_m) for x, y in hole]).astype(np.int32)
+            if len(inner) > 2:
+                cv2.fillPoly(mask, [inner-offset], 0)
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        mask = cv2.erode(mask, k, iterations=1)
+        pix = sat.rgb[y0:y1, x0:x1][mask > 0]
+        if len(pix) < 25:
+            continue
+        # Reject deep roof shadows, blue cast shadows, and bright specular spots
+        hsv = cv2.cvtColor(pix.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3)
+        canopy = (hsv[:, 0] >= 29) & (hsv[:, 0] < 81) & (hsv[:, 1] > 45)
+        blue_shadow = (pix[:, 2].astype(np.int16) - pix[:, 0].astype(np.int16) > 22) & (hsv[:, 2] < 95)
+        keep = (hsv[:, 2] >= 42) & (hsv[:, 2] <= 239) & ~canopy & ~blue_shadow
+        if keep.sum() < max(15, .22 * len(pix)):
+            continue
+        pix = pix[keep]
+        v_vals = hsv[keep, 2]
+        # Prefer sunlit roof slope pixels (upper 60% brightness) on pitched roofs
+        v_cut = np.percentile(v_vals, 40)
+        sunlit = pix[v_vals >= v_cut]
+        med = np.median(sunlit if len(sunlit) >= 12 else pix, axis=0)
+        roof_colors[bid] = f"#{int(med[0]):02x}{int(med[1]):02x}{int(med[2]):02x}"
+    return roof_colors
+
+
+def _estimate_tree_height(xm: float, ym: float, radius_m: float, in_forest: bool = False) -> float:
+    h_hex = hashlib.md5(f"{xm:.1f}_{ym:.1f}".encode()).hexdigest()
+    tier = int(h_hex[:4], 16) / 0xFFFF
+    jitter = (int(h_hex[4:8], 16) / 0xFFFF - 0.5) * 2.0
+    if in_forest:
+        # Stratified woodland canopy: understory/young (~22%), mid-story (~48%), mature/emergent (~30%)
+        if tier < 0.22:
+            h = 4.5 + (tier / 0.22) * 3.5 + jitter * 0.4
+        elif tier < 0.70:
+            h = 9.5 + ((tier - 0.22) / 0.48) * 6.0 + (radius_m - 2.0) * 0.45 + jitter * 0.6
+        else:
+            h = 15.5 + ((tier - 0.70) / 0.30) * 7.5 + (radius_m - 2.2) * 0.5 + jitter * 0.7
+        return round(float(np.clip(h, 4.5, 23.0)), 2)
+    return round(float(np.clip(radius_m * 3.2 + 1.8 + jitter * 1.4, 4.5, 15.5)), 2)
+
+
+def _estimate_trunk_scale(xm: float, ym: float, radius_m: float, height_m: float, in_forest: bool = False) -> float:
+    h_seed = int(hashlib.md5(f"trunk_{xm:.1f}_{ym:.1f}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    base = 0.72 + (height_m - 4.5) / 18.5 * 0.55 + (radius_m - 1.5) * 0.08
+    if in_forest and height_m < 8.0:
+        base *= 0.85
+    jitter = (h_seed - 0.5) * 0.38
+    return round(float(np.clip(base + jitter, 0.65, 1.65)), 2)
+
+
+def detect_trees_v4(
+    sat: SatelliteImage,
+    osm_data: dict[str, Any],
+    parallax_dx_m: float = 0.0,
+    parallax_dy_m: float = 0.0,
+    dedup_radius_m: float = 2.2,
+) -> list[dict[str, Any]]:
+    """Fast Esri z18 crown detector with forest canopy peak separation & woodland infill:
+    - Masks OSM buildings & roads (plus narrow trail mask for forest infill)
+    - Filters flat lawns via 5x5 Sobel/Laplacian local texture variance
+    - Filters deep shadows via HSV V lower bound and G > B + delta
+    - Applies inverse parallax shift (-dx, -dy) to crown coordinates
+    - Detects continuous canopy tops via smoothed green-channel local maxima
+    - Runs deterministic jittered-grid infill inside OSM forest/wood/scrub & dense veg interiors
+    - Assigns stratified heights and trunk_scale multipliers.
+    """
+    H, W = sat.rgb.shape[:2]
+    m_per_px = sat.m_per_px
+
+    # Build vector unions for strict final geometric filtering
+    bld_polys = [b["poly_m"] for b in osm_data["buildings"] if b.get("poly_m") is not None]
+    bld_polys.extend(osm_data.get("neighbor_buildings", ()))
+    from shapely import STRtree, prepare
+    building_tree = STRtree(bld_polys) if bld_polys else None
+
+    road_bufs = []
+    path_bufs = []
+    for rd in osm_data["roads"]:
+        if len(rd["coords_m"]) < 2:
+            continue
+        if rd["kind"] not in ("footway", "path", "cycleway", "steps"):
+            road_bufs.append(LineString(rd["coords_m"]).buffer(max(4.0, rd["width_m"]) * 0.5 + 0.5))
+        else:
+            path_bufs.append(LineString(rd["coords_m"]).buffer(max(1.2, rd["width_m"] * 0.5) + 0.4))
+    road_union = unary_union(road_bufs) if road_bufs else None
+    if road_union is not None:
+        prepare(road_union)
+    path_union = unary_union(path_bufs) if path_bufs else None
+    if path_union is not None:
+        prepare(path_union)
+
+    # Forest / wood / scrub / park polygons from OSM green_areas
+    forest_records: list[tuple[Polygon, str | None]] = []
+    scrub_polys: list[Polygon] = []
+    park_polys: list[Polygon] = []
+    for ga in osm_data.get("green_areas") or []:
+        kind = ga.get("kind")
+        if kind not in ("forest", "wood", "scrub", "park", "garden", "recreation_ground"):
+            continue
+        gp = ga.get("poly_m")
+        if gp is None:
+            ext = ga.get("polygon_m") or ga.get("exterior_m") or []
+            if len(ext) < 3:
+                continue
+            gp = Polygon(ext, ga.get("holes_m") or [])
+        if not gp.is_valid:
+            gp = gp.buffer(0)
+        if gp.is_empty or gp.area < 20.0:
+            continue
+        if kind in ("forest", "wood"):
+            forest_records.append((gp, ga.get("leaf_type")))
+        elif kind == "scrub":
+            scrub_polys.append(gp)
+        else:
+            park_polys.append(gp)
+
+    forest_polys = [p for p, _ in forest_records]
+    forest_tree = STRtree(forest_polys) if forest_polys else None
+    park_tree = STRtree(park_polys) if park_polys else None
+    is_urban = len(bld_polys) >= 4
+
+    def _forest_info(pt: Point) -> tuple[bool, str | None]:
+        if forest_tree is None:
+            return False, None
+        for idx in forest_tree.query(pt, predicate="intersects"):
+            poly, lt = forest_records[idx]
+            if poly.covers(pt):
+                return True, (None if lt == "mixed" else lt)
+        return False, None
+
+    def _in_park(pt: Point) -> bool:
+        if park_tree is None:
+            return False
+        for idx in park_tree.query(pt, predicate="intersects"):
+            if park_polys[idx].covers(pt):
+                return True
+        return False
+
+    # Raster exclusion mask (shifted by +parallax into satellite pixel space)
+    excl = np.zeros((H, W), dtype=np.uint8)
+    for poly in bld_polys:
+        g = poly.buffer(0.8)
+        geoms = [g] if g.geom_type == "Polygon" else [p for p in getattr(g, "geoms", []) if p.geom_type == "Polygon"]
+        for p in geoms:
+            pts = np.round(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in p.exterior.coords])).astype(np.int32)
+            rings = [pts] + [np.rint([sat.m_to_px(x+parallax_dx_m, y+parallax_dy_m)
+                                    for x, y in hole.coords]).astype(np.int32) for hole in p.interiors]
+            cv2.fillPoly(excl, rings, 255)
+
+    for w in osm_data["water"]:
+        p = w.get("poly_m")
+        if p is not None:
+            cv2.fillPoly(excl, [_poly_m_to_sat_pts(p, sat)], 255)
+
+    for pl in osm_data["platforms"]:
+        pts = np.round(np.array([sat.m_to_px(x, y) for x, y in pl["polygon_m"]])).astype(np.int32)
+        if len(pts) >= 3:
+            cv2.fillPoly(excl, [pts], 255)
+
+    for rd in osm_data["roads"]:
+        pts = np.round(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in rd["coords_m"]])).astype(np.int32)
+        if len(pts) >= 2:
+            thick = max(3, int(round((rd["width_m"] + 0.8) / m_per_px)))
+            cv2.polylines(excl, [pts], False, 255, thickness=thick)
+
+    for rw in osm_data["railways"]:
+        pts = np.round(np.array([sat.m_to_px(x, y) for x, y in rw["coords_m"]])).astype(np.int32)
+        if len(pts) >= 2:
+            thick = max(5, int(round(4.6 / m_per_px)))
+            cv2.polylines(excl, [pts], False, 255, thickness=thick)
+
+    # Foliage mask: HSV + G > B + delta + 5x5 Sobel/Laplacian canopy texture filter (rejects flat lawns & deep shadows)
+    rgb_f = sat.rgb.astype(np.float32)
+    R, G, B = rgb_f[:, :, 0], rgb_f[:, :, 1], rgb_f[:, :, 2]
+    exg = 2.0 * G - R - B
+    hsv = cv2.cvtColor(sat.rgb, cv2.COLOR_RGB2HSV)
+    H_ch, S_ch, V_ch = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+
+    gray = cv2.cvtColor(sat.rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    sx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    sy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.hypot(sx, sy)
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F, ksize=3))
+    tex_5x5 = cv2.blur(grad_mag, (5, 5)) + 0.5 * cv2.blur(lap, (5, 5))
+
+    veg = (
+        (H_ch >= 22) & (H_ch <= 96)
+        & (S_ch >= 20)
+        & (V_ch >= 24) & (V_ch <= 175)  # lower V=24 rejects deep shadows
+        & (G > B + 6.0)                 # G > B + delta rejects blue-grey shadows
+        & (exg > 4.0)
+        & (tex_5x5 > 22.0)              # 5x5 texture variance rejects flat lawns
+        & (excl == 0)
+    ).astype(np.uint8) * 255
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    veg = cv2.morphologyEx(veg, cv2.MORPH_OPEN, k3)
+    veg = cv2.morphologyEx(veg, cv2.MORPH_CLOSE, k3)
+
+    dist = cv2.distanceTransform(veg, cv2.DIST_L2, 5)
+    min_r_px = max(3, int(round(1.4 / m_per_px)))
+    max_r_px = int(round(4.6 / m_per_px))
+    peak_win = max(5, int(round(4.0 / m_per_px)) | 1)
+    dilated = cv2.dilate(dist, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (peak_win, peak_win)))
+    peaks = (dist == dilated) & (dist >= min_r_px)
+    num_labels, _, _, centroids = cv2.connectedComponentsWithStats(peaks.astype(np.uint8))
+
+    # Continuous forest canopy pass: local maxima of smoothed green channel inside deep veg blobs
+    deep_veg_px = max(4, int(round(3.0 / m_per_px)))
+    g_smooth = cv2.GaussianBlur(G, (5, 5), 1.0)
+    g_win = max(5, int(round(3.8 / m_per_px)) | 1)
+    g_dilated = cv2.dilate(g_smooth, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (g_win, g_win)))
+    canopy_peaks = (g_smooth == g_dilated) & (dist >= deep_veg_px) & (excl == 0)
+    num_c_labels, _, _, c_centroids = cv2.connectedComponentsWithStats(canopy_peaks.astype(np.uint8))
+
+    trees: list[dict[str, Any]] = []
+    cells: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    proj = sat.proj
+    max_cell_r = 8.0 if is_urban else max(dedup_radius_m, 2.4)
+
+    def add(xm, ym, radius, source, tags=None, in_forest=False, forest_leaf=None, min_dist=None, reject_paths=False):
+        xm, ym = round(xm, 2), round(ym, 2)
+        if not (proj.min_x <= xm < proj.max_x and proj.min_y <= ym < proj.max_y):
+            return
+        pt = Point(xm, ym)
+        if not in_forest:
+            f_hit, f_leaf = _forest_info(pt)
+            if f_hit:
+                in_forest = True
+                forest_leaf = forest_leaf or f_leaf
+        in_park = _in_park(pt)
+        if is_urban and not in_forest and not in_park and source != "osm":
+            if radius < 1.7:
+                return
+            dd = max(min_dist or 0.0, 8.0)
+        else:
+            dd = min_dist if min_dist is not None else (2.4 if in_forest else dedup_radius_m)
+        cell = int(xm // max_cell_r), int(ym // max_cell_r)
+        for x in range(cell[0] - 1, cell[0] + 2):
+            for y in range(cell[1] - 1, cell[1] + 2):
+                if any((xm - ox) ** 2 + (ym - oy) ** 2 < dd * dd for ox, oy in cells.get((x, y), ())):
+                    return
+        if road_union is not None and road_union.contains(pt):
+            return
+        if reject_paths and path_union is not None and path_union.contains(pt):
+            return
+        if building_tree is not None:
+            wall = bld_polys[building_tree.nearest(pt)].distance(pt)
+            if wall < 1.25:
+                return
+            radius = min(radius, wall - .35)
+        max_r = 4.6 if (in_forest or source == "osm") else 3.6
+        r = round(max(0.9, min(max_r, radius)), 2)
+        h_m = _estimate_tree_height(xm, ym, r, in_forest=in_forest)
+        rec = {
+            "x_m": xm,
+            "y_m": ym,
+            "crown_radius_m": r,
+            "height_m": h_m,
+            "trunk_scale": _estimate_trunk_scale(xm, ym, r, h_m, in_forest=in_forest),
+            "source": source,
+        }
+        if in_forest:
+            rec["forest"] = True
+        if in_park:
+            rec["park"] = True
+        if forest_leaf and forest_leaf != "mixed":
+            rec["leaf_type"] = forest_leaf
+        if tags:
+            rec.update({k: tags[k] for k in ("species", "leaf_type", "height_m") if tags.get(k)})
+            rec["height_m"] = max(1.5, min(34.0, rec["height_m"]))
+            rec["trunk_scale"] = _estimate_trunk_scale(xm, ym, r, rec["height_m"], in_forest=in_forest)
+        trees.append(rec)
+        cells.setdefault(cell, []).append((xm, ym))
+
+    for tree in osm_data["osm_trees"]:
+        add(tree["x"], tree["y"], (tree.get("diameter_m") or 5.6) / 2, "osm", tree)
+
+    for px, py in centroids[1:num_labels]:
+        xm, ym = sat.px_to_m(px, py)
+        radius = min(float(dist[round(py), round(px)]), max_r_px) * m_per_px
+        add(xm - parallax_dx_m, ym - parallax_dy_m, radius, "sat_cv_v5")
+
+    for px, py in c_centroids[1:num_c_labels]:
+        xm, ym = sat.px_to_m(px, py)
+        tx, ty = xm - parallax_dx_m, ym - parallax_dy_m
+        if is_urban:
+            tpt = Point(tx, ty)
+            if not _forest_info(tpt)[0] and not _in_park(tpt):
+                continue
+        raw_d = float(dist[min(H - 1, max(0, round(py))), min(W - 1, max(0, round(px)))])
+        seed_val = int(hashlib.md5(f"can_{px:.1f}_{py:.1f}".encode()).hexdigest()[:4], 16) / 0xFFFF
+        radius = min(max(1.8, raw_d * m_per_px * 0.55), 3.9) * (0.85 + seed_val * 0.35)
+        add(tx, ty, radius, "sat_canopy", in_forest=True, min_dist=2.4)
+
+    def _infill_poly(poly: Polygon, step_m: float, source: str, in_forest: bool, forest_leaf: str | None):
+        minx, miny, maxx, maxy = poly.bounds
+        minx = max(minx, proj.min_x)
+        miny = max(miny, proj.min_y)
+        maxx = min(maxx, proj.max_x)
+        maxy = min(maxy, proj.max_y)
+        if maxx <= minx or maxy <= miny:
+            return
+        prepare(poly)
+        gx0 = int(np.floor(minx / step_m))
+        gx1 = int(np.ceil(maxx / step_m))
+        gy0 = int(np.floor(miny / step_m))
+        gy1 = int(np.ceil(maxy / step_m))
+        for gx in range(gx0, gx1):
+            for gy in range(gy0, gy1):
+                h_hex = hashlib.md5(f"inf_{source}_{gx}_{gy}".encode()).hexdigest()
+                jx = int(h_hex[:4], 16) / 0xFFFF
+                jy = int(h_hex[4:8], 16) / 0xFFFF
+                jr = int(h_hex[8:12], 16) / 0xFFFF
+                xm = (gx + 0.1 + jx * 0.8) * step_m
+                ym = (gy + 0.1 + jy * 0.8) * step_m
+                pt = Point(xm, ym)
+                if not poly.contains(pt):
+                    continue
+                px, py = sat.m_to_px(xm + parallax_dx_m, ym + parallax_dy_m)
+                ipx, ipy = int(round(px)), int(round(py))
+                if 0 <= ipx < W and 0 <= ipy < H and excl[ipy, ipx] > 0:
+                    continue
+                radius = (2.0 + jr * 2.1) if in_forest else (1.4 + jr * 1.4)
+                add(xm, ym, radius, source, in_forest=in_forest, forest_leaf=forest_leaf, min_dist=2.4 if in_forest else 2.2, reject_paths=True)
+
+    # OSM forest/wood infill (dense 4.2m grid) & scrub infill (5.8m grid)
+    for poly, lt in forest_records:
+        _infill_poly(poly, 4.2, "forest_infill", True, None if lt == "mixed" else lt)
+    for poly in scrub_polys:
+        _infill_poly(poly, 5.8, "scrub_infill", False, None)
+
+    # Dense interior satellite veg infill where no OSM forest polygon exists
+    dense_r_px = max(5.0, 4.5 / m_per_px)
+    step_m = 4.6
+    gx0 = int(np.floor(proj.min_x / step_m))
+    gx1 = int(np.ceil(proj.max_x / step_m))
+    gy0 = int(np.floor(proj.min_y / step_m))
+    gy1 = int(np.ceil(proj.max_y / step_m))
+    for gx in range(gx0, gx1):
+        for gy in range(gy0, gy1):
+            h_hex = hashlib.md5(f"vinf_{gx}_{gy}".encode()).hexdigest()
+            jx = int(h_hex[:4], 16) / 0xFFFF
+            jy = int(h_hex[4:8], 16) / 0xFFFF
+            jr = int(h_hex[8:12], 16) / 0xFFFF
+            xm = (gx + 0.1 + jx * 0.8) * step_m
+            ym = (gy + 0.1 + jy * 0.8) * step_m
+            px, py = sat.m_to_px(xm + parallax_dx_m, ym + parallax_dy_m)
+            ipx, ipy = int(round(px)), int(round(py))
+            if not (0 <= ipx < W and 0 <= ipy < H):
+                continue
+            if excl[ipy, ipx] > 0 or dist[ipy, ipx] < dense_r_px:
+                continue
+            if is_urban:
+                vpt = Point(xm, ym)
+                if not _forest_info(vpt)[0] and not _in_park(vpt):
+                    continue
+            radius = 2.0 + jr * 2.0
+            add(xm, ym, radius, "sat_infill", in_forest=True, min_dist=2.6, reject_paths=True)
+
+    return trees
+
+
+def detect_paved_surfaces_from_sat(
+    sat: SatelliteImage,
+    osm_data: dict[str, Any],
+    parallax_dx_m: float = 0.0,
+    parallax_dy_m: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Fast (~20ms) Esri z18 paved-courtyard / concrete-yard / parking-apron extractor.
+    Uses pure OpenCV + NumPy (Android-compatible) on a 2x downsampled raster to detect
+    unmapped asphalt/concrete yards outside OSM buildings, roads, parks, and water.
+    """
+    H, W = sat.rgb.shape[:2]
+    if H < 64 or W < 64:
+        return []
+    scale = 2
+    sH, sW = H // scale, W // scale
+    rgb = cv2.resize(sat.rgb, (sW, sH), interpolation=cv2.INTER_AREA)
+    m_per_px = sat.m_per_px * scale
+
+    def _to_spx(coords):
+        return np.rint(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in coords]) / scale).astype(np.int32)
+
+    excl = np.zeros((sH, sW), dtype=np.uint8)
+    for b in osm_data.get("buildings") or []:
+        poly = b.get("poly_m")
+        if poly is not None and not poly.is_empty:
+            pts = _to_spx(poly.exterior.coords)
+            if len(pts) >= 3:
+                cv2.fillPoly(excl, [pts], 255)
+    for nb in osm_data.get("neighbor_buildings") or []:
+        if nb is not None and not nb.is_empty:
+            pts = _to_spx(nb.exterior.coords)
+            if len(pts) >= 3:
+                cv2.fillPoly(excl, [pts], 255)
+    for ga in osm_data.get("green_areas") or []:
+        if ga.get("kind") in ("forest", "wood", "park", "garden", "recreation_ground", "scrub"):
+            gp = ga.get("poly_m")
+            if gp is not None and not gp.is_empty:
+                pts = _to_spx(gp.exterior.coords)
+                if len(pts) >= 3:
+                    cv2.fillPoly(excl, [pts], 255)
+    for w in osm_data.get("water") or []:
+        wp = w.get("poly_m")
+        if wp is not None and not wp.is_empty:
+            pts = _to_spx(wp.exterior.coords)
+            if len(pts) >= 3:
+                cv2.fillPoly(excl, [pts], 255)
+    for rd in osm_data.get("roads") or []:
+        coords = rd.get("coords_m") or []
+        if len(coords) >= 2:
+            pts = _to_spx(coords)
+            thick = max(2, int(round((float(rd.get("width_m") or 5.0) + 0.6) / m_per_px)))
+            cv2.polylines(excl, [pts], False, 255, thickness=thick)
+
+    rgb_f = rgb.astype(np.float32)
+    R, G, B = rgb_f[:, :, 0], rgb_f[:, :, 1], rgb_f[:, :, 2]
+    exg = 2.0 * G - R - B
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    S_ch, V_ch = hsv[:, :, 1], hsv[:, :, 2]
+
+    # Neutral low-saturation grey/concrete/asphalt pixels (rejects greenery, deep shadows, bright clouds)
+    paved = (
+        (excl == 0)
+        & (exg < 6.0)
+        & (S_ch < 44)
+        & (V_ch >= 78) & (V_ch <= 205)
+        & (np.abs(R - B) < 24.0)
+    ).astype(np.uint8) * 255
+
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    paved = cv2.morphologyEx(paved, cv2.MORPH_OPEN, k_open)
+    paved = cv2.morphologyEx(paved, cv2.MORPH_CLOSE, k_close)
+
+    contours, hierarchy = cv2.findContours(paved, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours or hierarchy is None:
+        return []
+    hier = hierarchy[0]
+    min_area_px = 45.0 / (m_per_px * m_per_px)
+    eps_px = max(1.2, 1.15 / m_per_px)
+    out: list[dict[str, Any]] = []
+
+    def _ring_m(cnt):
+        approx = cv2.approxPolyDP(cnt, eps_px, True).reshape(-1, 2)
+        if len(approx) < 3:
+            return None
+        pts = []
+        for px, py in approx:
+            xm, ym = sat.px_to_m(float(px) * scale, float(py) * scale)
+            pts.append([round(xm - parallax_dx_m, 2), round(ym - parallax_dy_m, 2)])
+        return pts
+
+    for idx, cnt in enumerate(contours):
+        if hier[idx][3] != -1:
+            continue
+        if cv2.contourArea(cnt) < min_area_px:
+            continue
+        ext = _ring_m(cnt)
+        if not ext:
+            continue
+        holes = []
+        child = hier[idx][2]
+        while child != -1:
+            if cv2.contourArea(contours[child]) >= min_area_px * 0.35:
+                hr = _ring_m(contours[child])
+                if hr:
+                    holes.append(hr)
+            child = hier[child][0]
+        out.append({"exterior_m": ext, "holes_m": holes, "surface_class": "yard_asphalt"})
+    return out

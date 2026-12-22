@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://3d-map.local/schemas/tile_v0.1.schema.json",
+  "title": "CityTileV01",
+  "type": "object",
+  "required": ["schema_version", "tile_id", "crs", "local_origin", "bbox", "bounds_m", "terrain", "buildings", "environment", "stats"],
+  "properties": {
+    "schema_version": { "const": "0.1.0" },
+    "tile_id": { "type": "string" },
+    "crs": { "type": "string" },
+    "local_origin": {
+      "type": "object",
+      "required": ["lat", "lon"],
+      "properties": {
+        "lat": { "type": "number" },
+        "lon": { "type": "number" }
+      }
+    },
+    "bbox": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": { "type": "number" }
+    },
+    "bounds_m": {
+      "type": "object",
+      "required": ["min_x", "max_x", "min_y", "max_y", "width_m", "height_m"],
+      "properties": {
+        "min_x": { "type": "number" },
+        "max_x": { "type": "number" },
+        "min_y": { "type": "number" },
+        "max_y": { "type": "number" },
+        "width_m": { "type": "number" },
+        "height_m": { "type": "number" }
+      }
+    },
+    "terrain": {
+      "type": "object",
+      "required": ["source", "grid_shape", "elevation_min_m", "elevation_max_m", "base_elevation_m", "heights_m"],
+      "properties": {
+        "source": { "type": "string" },
+        "grid_shape": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } },
+        "elevation_min_m": { "type": "number" },
+        "elevation_max_m": { "type": "number" },
+        "base_elevation_m": { "type": "number" },
+        "satellite_texture": { "type": ["string", "null"] },
+        "heights_m": {
+          "type": "array",
+          "items": { "type": "array", "items": { "type": "number" } }
+        }
+      }
+    },
+    "buildings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "building_type", "footprint_m", "ground_elevation_m", "foundation_skirt_m", "sections", "passport", "appearance", "entrances", "ground_floor_poi"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": ["string", "null"] },
+          "address": { "type": ["string", "null"] },
+          "building_type": { "type": "string" },
+          "footprint_m": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }
+          },
+          "holes_m": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }
+            }
+          },
+          "centroid_m": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+          "ground_elevation_m": { "type": "number" },
+          "foundation_skirt_m": { "type": "number" },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["levels", "height_m", "base_m"],
+              "properties": {
+                "levels": { "type": "integer", "minimum": 1 },
+                "height_m": { "type": "number", "minimum": 1.0 },
+                "base_m": { "type": "number" },
+                "levels_source": { "type": "string" }
+              }
+            }
+          },
+          "passport": {
+            "type": "object",
+            "properties": {
+              "source": { "type": "string" },
+              "year": { "type": ["integer", "null"] },
+              "series": { "type": ["string", "null"] },
+              "archetype": { "type": "string" },
+              "wall_material": { "type": ["string", "null"] },
+              "entrances_count": { "type": ["integer", "null"] },
+              "balconies": { "type": "string" }
+            }
+          },
+          "appearance": {
+            "type": "object",
+            "required": ["roof_hex", "roof_source", "roof_shape", "wall_primary_hex", "base_hex", "facade_zones_hex", "facade_source", "confidence"],
+            "properties": {
+              "roof_hex": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+              "roof_source": { "type": "string" },
+              "roof_shape": { "type": "string" },
+              "roof_superstructure": { "type": "boolean" },
+              "wall_primary_hex": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+              "base_hex": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+              "accent_hex": { "type": ["string", "null"], "pattern": "^#[0-9a-fA-F]{6}$" },
+              "facade_zones_hex": {
+                "type": "object",
+                "required": ["base", "low", "mid", "top"],
+                "properties": {
+                  "base": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                  "low": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                  "mid": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" },
+                  "top": { "type": "string", "pattern": "^#[0-9a-fA-F]{6}$" }
+                }
+              },
+              "facade_source": { "type": "string" },
+              "facade_meta": { "type": "object" },
+              "confidence": {
+                "type": "object",
+                "required": ["roof", "facade"],
+                "properties": {
+                  "roof": { "type": "number", "minimum": 0, "maximum": 1 },
+                  "facade": { "type": "number", "minimum": 0, "maximum": 1 }
+                }
+              }
+            }
+          },
+          "entrances": { "type": "array" },
+          "ground_floor_poi": { "type": "array" }
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": ["roads", "railways", "platforms", "parkings", "playgrounds", "green_areas", "water", "barriers", "street_furniture", "trees"],
+      "properties": {
+        "roads": { "type": "array" },
+        "railways": { "type": "array" },
+        "platforms": { "type": "array" },
+        "parkings": { "type": "array" },
+        "playgrounds": { "type": "array" },
+        "green_areas": { "type": "array" },
+        "water": { "type": "array" },
+        "barriers": { "type": "array" },
+        "street_furniture": { "type": "array" },
+        "trees": { "type": "array" }
+      }
+    },
+    "stats": { "type": "object" }
+  }
+}

@@ -1,0 +1,28 @@
+[project]
+name = "3d-map-core"
+version = "0.1.0"
+description = "Modular Data Core & CV pipeline for stylized 3D Russian city generation"
+license = "GPL-3.0-or-later"
+requires-python = ">=3.11"
+dependencies = [
+    "requests",
+    "shapely>=2.1",
+    "pyproj",
+    "numpy",
+    "pillow",
+    "opencv-python-headless",
+    "beautifulsoup4",
+    "lxml",
+    "socksio",
+]
+
+[project.optional-dependencies]
+desktop = ["pywebview>=5.0"]
+hq = ["torch", "transformers", "onnxruntime", "scikit-learn"]
+full = ["pywebview>=5.0", "torch", "transformers", "onnxruntime", "scikit-learn"]
+
+[tool.setuptools.packages.find]
+include = ["data_core*", "cv_pipeline*", "vision*"]
+
+[tool.setuptools.package-data]
+"data_core.fusion" = ["building_model.json"]

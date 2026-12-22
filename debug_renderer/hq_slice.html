@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#111c27">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Kvartal">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <title>Kvartal · Прогулки в 3D</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="preload" href="./vendor/adwaita-sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="./district/game.css">
+  <link rel="stylesheet" href="./district/menus.css">
+  <link rel="stylesheet" href="./district/mobile.css">
+  <link rel="stylesheet" href="./district/atlas.css">
+  <script>if(new URLSearchParams(location.search).has('scene'))location.replace('lab.html'+location.search);</script>
+  <script type="importmap">{"imports":{"three":"./vendor/three.js"}}</script>
+</head>
+<body>
+  <div id="rotate-device" role="status" hidden><i data-icon="body"></i><b>Поверните телефон</b><span>Игра работает в горизонтальном режиме</span></div>
+  <canvas id="view" tabindex="0" aria-label="Трёхмерная карта"></canvas>
+  <main id="hud">
+    <div id="hud-top">
+      <button id="place" class="glass" data-action="map" title="Открыть карту (M)">
+        <span class="compass"><i data-icon="direction"></i></span>
+        <span><b id="street">Kvartal</b><small><span id="direction">С</span><em>·</em><span id="movement">Пешком</span></small></span>
+      </button>
+      <div id="toolbar" class="glass bar">
+        <button id="light" data-action="weather" title="Сменить освещение (T)" aria-label="Сменить освещение"><i data-icon="sun"></i></button>
+        <button id="mode-tool" data-action="mode" title="Режим передвижения (1–5)" aria-label="Режим передвижения"><i data-icon="walk"></i></button>
+        <button data-action="map" title="Карта и поиск (M)" aria-label="Карта и поиск"><i data-icon="map"></i></button>
+        <button data-action="mp" class="mp-tool-btn" title="Мультиплеер (O)" aria-label="Мультиплеер"><i data-icon="users"></i><span id="mp-badge" hidden>1</span></button>
+        <span class="rule"></span>
+        <button data-action="menu" title="Настройки и управление (Esc)" aria-label="Настройки и управление"><i data-icon="menu"></i></button>
+      </div>
+    </div>
+    <div id="performance" class="glass" hidden></div>
+    <div id="reticle" hidden></div>
+    <div id="record" hidden><span>REC</span> <time></time></div>
+    <button id="radar" data-action="map" title="Карта района (M)" aria-label="Карта района">
+      <canvas id="mini" width="360" height="360"></canvas>
+      <span class="north">С</span><kbd>M</kbd>
+    </button>
+    <div id="lesson" class="glass"></div>
+    <div id="notices">
+      <button id="target" class="glass" data-action="clear" title="Убрать метку" hidden><i data-icon="direction"></i><span></span><i data-icon="close"></i></button>
+      <div id="task" class="glass" hidden></div>
+    </div>
+    <div id="speed" class="glass" hidden>
+      <div><b id="kmh">0</b> км/ч <strong id="gear"></strong></div>
+      <div id="rpm"><span></span></div>
+      <small id="car-info"></small>
+    </div>
+    <div id="touch-ui" hidden aria-label="Сенсорное управление"></div>
+  </main>
+  <div id="camera-fade" aria-hidden="true"></div>
+  <div id="eyelids" hidden aria-hidden="true"><div></div><div></div></div>
+  <button id="transit" hidden></button>
+  <div id="message" aria-live="polite"></div>
+  <div id="shade" hidden></div>
+  <aside id="panel" class="drawer" hidden>
+    <div class="heading"><span class="brand"><i data-icon="mark"></i> Kvartal</span><button class="close" data-action="close" title="Закрыть (Esc)"><i data-icon="close"></i></button></div>
+    <section id="journey" hidden></section>
+    <div id="dossier" hidden></div>
+  </aside>
+  <section id="main-menu" hidden aria-label="Главное меню">
+    <div class="title-top">
+      <button class="title-location" data-action="map" title="Сменить место">
+        <i data-icon="pin"></i>
+        <span><b id="menu-location">Kvartal</b><small id="menu-coordinates"></small></span>
+        <i data-icon="chevron"></i>
+      </button>
+      <div class="title-tools">
+        <button data-action="sound" title="Звук" aria-label="Звук"><i data-icon="volume"></i></button>
+        <button data-action="controls" title="Управление" aria-label="Управление"><i data-icon="help"></i></button>
+        <button data-action="full" title="На весь экран" aria-label="На весь экран"><i data-icon="expand"></i></button>
+      </div>
+    </div>
+    <div class="title-body">
+      <h1 class="wordmark"><i data-icon="mark"></i>Kvartal</h1>
+      <div class="menu-caption quick-label">Передвижение <kbd>1–5</kbd></div>
+      <div class="segments grid5" role="group" aria-label="Режим старта">
+        <button data-mode="walk"><i data-icon="walk"></i>Пешком</button>
+        <button data-mode="body" title="Нагрудная камера"><i data-icon="body"></i>Камера</button>
+        <button data-mode="drone"><i data-icon="drone"></i>Дрон</button>
+        <button data-mode="drive"><i data-icon="car"></i>Машина</button>
+        <button data-mode="kick"><i data-icon="kick"></i>Самокат</button>
+      </div>
+      <button id="btn-play" class="primary" data-action="resume"><i data-icon="play"></i><span>Начать прогулку</span><kbd>Enter</kbd></button>
+      <div class="title-links">
+        <button data-action="map"><i data-icon="map"></i><span>Карта<span class="long-label"> и поиск</span></span><i data-icon="chevron"></i></button>
+        <button data-action="mp"><i data-icon="users"></i><span>Играть вместе</span><i data-icon="chevron"></i></button>
+        <button data-action="char"><i data-icon="user"></i><span>Персонаж</span><i data-icon="chevron"></i></button>
+        <button data-action="settings"><i data-icon="sliders"></i><span>Настройки</span><i data-icon="chevron"></i></button>
+        <button id="btn-menu-home" data-action="home" hidden><i data-icon="home"></i><span>К началу<span class="long-label"> карты</span></span><i data-icon="chevron"></i></button>
+      </div>
+    </div>
+    <div class="title-weather">
+      <span class="quick-label">Время и погода <kbd>T</kbd></span>
+      <div class="segments grid4" role="group" aria-label="Время и погода">
+        <button data-weather="day"><i data-icon="sun"></i>День</button>
+        <button data-weather="golden"><i data-icon="sunset"></i>Закат</button>
+        <button data-weather="evening"><i data-icon="moon"></i>Ночь</button>
+        <button data-weather="rain"><i data-icon="rain"></i>Дождь</button>
+      </div>
+    </div>
+    <div class="title-bottom"><span id="menu-status"></span></div>
+  </section>
+  <section id="mode-menu" class="modal-card" hidden aria-label="Режим передвижения">
+    <div class="heading"><h1>Передвижение</h1><button class="close" data-action="close" aria-label="Закрыть"><i data-icon="close"></i></button></div>
+    <div class="mode-options"></div>
+    <span class="quick-label">Время и погода</span>
+    <div class="weather-options"></div>
+  </section>
+  <section id="pause-menu" class="modal-card" hidden aria-label="Меню паузы">
+    <div class="heading">
+      <i data-icon="mark"></i><div><h1>Пауза</h1><small id="pause-subtitle">Kvartal</small></div>
+      <button class="close" data-action="close" title="Продолжить (Esc)"><i data-icon="close"></i></button>
+    </div>
+    <button class="primary" data-action="close"><i data-icon="play"></i><span>Продолжить</span><kbd>Esc</kbd></button>
+    <div class="pause-quick">
+      <span class="quick-label">Передвижение <kbd>1–5</kbd></span>
+      <div class="mode-options"></div>
+      <span class="quick-label">Время и погода <kbd>T</kbd></span>
+      <div class="weather-options"></div>
+    </div>
+    <div class="pause-grid">
+      <button data-action="map"><i data-icon="map"></i>Карта и поиск</button>
+      <button data-action="mp"><i data-icon="users"></i>Играть вместе</button>
+      <button data-action="char"><i data-icon="user"></i>Персонаж</button>
+      <button data-action="settings"><i data-icon="sliders"></i>Настройки</button>
+      <button data-action="photo"><i data-icon="camera"></i>Сохранить кадр</button>
+      <button data-action="full"><i data-icon="expand"></i>На весь экран</button>
+      <button data-action="respawn"><i data-icon="rotate"></i>На дорогу</button>
+      <button data-action="controls"><i data-icon="help"></i>Управление</button>
+      <button data-action="title"><i data-icon="exit"></i>Главное меню</button>
+    </div>
+  </section>
+  <section id="settings-modal" class="modal-card settings-card" hidden aria-label="Настройки">
+    <div class="heading settings-head">
+      <h1>Настройки</h1>
+      <button class="close" data-action="close" title="Закрыть (Esc)"><i data-icon="close"></i></button>
+    </div>
+    <div class="settings-layout">
+      <nav class="settings-tabs" role="tablist">
+        <button role="tab" data-tab="graphics" class="on"><i data-icon="monitor"></i>Графика</button>
+        <button role="tab" data-tab="audio"><i data-icon="volume"></i>Звук</button>
+        <button role="tab" data-tab="controls"><i data-icon="keyboard"></i>Управление</button>
+        <button role="tab" data-tab="interface"><i data-icon="sliders"></i>Интерфейс</button>
+      </nav>
+      <div class="settings-body">
+        <div class="tab-pane" data-pane="graphics">
+          <h2>Качество графики</h2>
+          <div class="segments" id="quality">
+            <button data-quality="0">Низкое</button><button data-quality="1">Баланс</button><button data-quality="2">Высокое</button>
+          </div>
+          <div id="settings-graphics" class="settings-list"></div>
+        </div>
+        <div class="tab-pane" data-pane="audio" hidden>
+          <h2>Звук и озвучка</h2>
+          <div id="settings-audio" class="settings-list"></div>
+        </div>
+        <div class="tab-pane" data-pane="controls" hidden>
+          <h2>Камера и движение</h2>
+          <div id="settings-controls" class="settings-list"></div>
+          <h2>Транспорт</h2>
+          <div id="settings-vehicle" class="settings-list"></div>
+          <h2>Экранное управление</h2>
+          <div id="settings-touch" class="settings-list"></div>
+          <div class="touch-help">
+            <h2>Жесты на экране</h2>
+            <dl>
+              <dt>Идти или бежать</dt><dd>Отклоняйте левый джойстик. У края включается бег.</dd>
+              <dt>Осмотреться</dt><dd>Проведите по свободной части экрана.</dd>
+              <dt>Действие</dt><dd>Коснитесь дома, остановки или свободного места в салоне.</dd>
+              <dt>Полететь</dt><dd>Дважды нажмите прыжок. Стрелки меняют высоту.</dd>
+              <dt>Карта и дрон</dt><dd>Сведите или разведите два пальца для изменения масштаба или высоты.</dd>
+            </dl>
+          </div>
+          <div class="keyboard-section">
+            <div class="keybinds-head">
+              <div>
+                <h2 class="keyboard-heading">Назначение клавиш</h2>
+                <small class="keybinds-sub">Нажмите на клавишу, чтобы переназначить · <kbd>Esc</kbd> — отмена</small>
+              </div>
+              <button type="button" class="outline keybinds-reset-all" data-action="reset-keybinds"><i data-icon="rotate"></i>Сбросить клавиши</button>
+            </div>
+            <div id="settings-keybinds" class="keybinds-list"></div>
+            <div class="mouse-help">
+              <span><b>Мышь:</b> ЛКМ — захват и обзор · ПКМ или <kbd>F</kbd> — действие (дом, остановка, лифт, авто) · Колёсико — скорость полёта и зум</span>
+              <span><b>Тачпад:</b> включите «Режим тачпада» выше — свайп двумя пальцами и <kbd>←↑↓→</kbd> вращают камеру, щипок или <kbd>-</kbd>/<kbd>=</kbd> меняют зум и скорость, клик в захвате или <kbd>F</kbd> — действие</span>
+            </div>
+          </div>
+        </div>
+        <div class="tab-pane" data-pane="interface" hidden>
+          <h2>Отображение</h2>
+          <div id="settings-interface" class="settings-list"></div>
+          <div class="action-row" style="margin-top:16px">
+            <button data-action="full"><i data-icon="expand"></i> На весь экран</button>
+            <button data-action="photo"><i data-icon="camera"></i> Сохранить кадр</button>
+          </div>
+          <footer><span id="local-info"></span> · <a href="./lab.html" target="_blank" rel="noopener">Старый просмотрщик</a><br>
+          © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">Участники OpenStreetMap</a> · рельеф AWS Terrarium<br>Анализ спутниковых снимков Esri World Imagery.<br>Часть объектов и цветов восстановлена по косвенным данным.</footer>
+        </div>
+      </div>
+    </div>
+    <div class="settings-footer">
+      <button class="outline" data-action="reset-settings"><i data-icon="rotate"></i>Сбросить</button>
+      <button class="primary" data-action="close">Готово</button>
+    </div>
+  </section>
+  <section id="mp-chat" class="glass" hidden aria-label="Чат">
+    <div id="mp-chat-log" aria-live="polite"></div>
+    <form id="mp-chat-form" hidden>
+      <input id="mp-chat-input" type="text" maxlength="240" autocomplete="off" placeholder="Сообщение (Enter — отправить, Esc — отмена)">
+      <button type="submit" aria-label="Отправить"><i data-icon="send"></i></button>
+    </form>
+  </section>
+  <section id="mp-modal" class="modal-card mp-card" hidden aria-label="Мультиплеер">
+    <div class="heading">
+      <div>
+        <h1>Мультиплеер</h1>
+        <small id="mp-status">P2P · без своего сервера</small>
+      </div>
+      <button class="close" data-action="close" title="Закрыть (Esc)"><i data-icon="close"></i></button>
+    </div>
+    <div id="mp-lobby-view">
+      <label class="mp-field">
+        <span>Ваш ник</span>
+        <input id="mp-nick" type="text" maxlength="20" autocomplete="off" placeholder="Игрок">
+      </label>
+      <button class="outline mp-char-btn" data-action="char"><i data-icon="user"></i>Редактор персонажа</button>
+      <div class="mp-row">
+        <input id="mp-room-name" type="text" maxlength="32" autocomplete="off" placeholder="Название новой комнаты">
+        <button id="mp-create" class="primary">Создать</button>
+      </div>
+      <div class="mp-row">
+        <input id="mp-join-code" type="text" maxlength="24" autocomplete="off" placeholder="Код комнаты (например ABC123)">
+        <button id="mp-join-btn" class="outline">Войти</button>
+      </div>
+      <div class="mp-list-head">
+        <h2>Открытые комнаты</h2>
+        <button id="mp-refresh" class="outline" title="Обновить список">Обновить</button>
+      </div>
+      <div id="mp-rooms"></div>
+    </div>
+    <div id="mp-room-view" hidden>
+      <div class="mp-active-head">
+        <div>
+          <h2 id="mp-active-title">Комната</h2>
+          <small>Код: <b id="mp-active-code"></b></small>
+        </div>
+        <button id="mp-copy" class="outline" title="Скопировать код"><i data-icon="copy"></i><span>Копировать</span></button>
+      </div>
+      <div id="mp-players"></div>
+      <p class="mp-tip">ПКМ по чужой машине — сесть пассажиром (или за руль, если пустая). <kbd>Enter</kbd> — чат.</p>
+      <button class="outline mp-char-btn" data-action="char"><i data-icon="user"></i>Внешность персонажа</button>
+      <button id="mp-leave" class="outline">Выйти из комнаты</button>
+    </div>
+  </section>
+  <section id="char-modal" class="modal-card char-card" hidden aria-label="Редактор персонажа">
+    <div class="heading char-head">
+      <div>
+        <h1>Персонаж</h1>
+        <small>Облик в одиночной игре и мультиплеере</small>
+      </div>
+      <button class="close" data-action="close" title="Закрыть (Esc)"><i data-icon="close"></i></button>
+    </div>
+    <div class="char-layout">
+      <div class="char-stage">
+        <canvas id="char-preview" width="320" height="400" aria-label="Предпросмотр персонажа"></canvas>
+        <div class="char-stage-hint">Потяните, чтобы повернуть</div>
+        <div id="char-poses" class="char-pills char-pose-bar">
+          <button type="button" data-pose="idle" class="on">Стоит</button>
+          <button type="button" data-pose="walk">Идёт</button>
+          <button type="button" data-pose="run">Бежит</button>
+        </div>
+        <div class="char-stage-actions">
+          <button type="button" id="char-random" class="outline"><i data-icon="shuffle"></i>Случайный</button>
+          <button type="button" id="char-reset" class="outline"><i data-icon="rotate"></i>Сбросить</button>
+        </div>
+      </div>
+      <div id="char-controls" class="char-controls"></div>
+    </div>
+    <div class="char-footer">
+      <label class="char-toggle-row char-footer-toggle">
+        <input type="checkbox" id="char-third-person">
+        <span>Вид от 3-го лица (<kbd>F5</kbd>)</span>
+      </label>
+      <button class="primary" data-action="close">Готово</button>
+    </div>
+  </section>
+  <section id="atlas" hidden aria-label="Карта и поиск">
+    <canvas id="map" aria-label="Карта с выбором места"></canvas>
+    <aside class="drawer" aria-label="Выбор места">
+      <div class="map-header">
+        <button id="grip" aria-label="Свернуть список" aria-expanded="true" aria-controls="map-content"></button>
+        <div class="heading"><h1>Карта</h1><button class="close" data-action="close" title="Закрыть карту (Esc)" aria-label="Закрыть карту"><i data-icon="close"></i></button></div>
+        <form id="query" role="search">
+          <i data-icon="search"></i><input id="address" placeholder="Город, адрес, координаты" maxlength="170" enterkeyhint="search" autocomplete="off" aria-label="Поиск места">
+          <button type="button" id="clear-search" aria-label="Очистить" hidden><i data-icon="close"></i></button>
+          <button type="submit" title="Найти" aria-label="Найти"><i data-icon="arrow"></i></button>
+        </form>
+      </div>
+      <div id="map-content">
+      <div id="quick"><button>Москва</button><button>СПб</button><button>Казань</button><button>Станции</button><button>Метро</button></div>
+      <div id="results" aria-live="polite"></div>
+      <div id="chosen" aria-live="polite" hidden>
+        <span id="chosen-kind"></span><h2 id="chosen-title"></h2>
+        <div id="travel-note"></div>
+        <button class="primary" data-action="go">Переместиться сюда <i data-icon="arrow"></i></button>
+        <div class="action-row"><button data-action="pin"><i data-icon="pin"></i> Метка</button>
+        <button data-action="save" id="save"><i data-icon="star"></i> <span>Сохранить</span></button></div>
+        <div id="point-links"></div>
+      </div>
+      <div id="collection">
+        <div id="recent"></div><div id="saved"></div>
+        <h2>Рядом</h2><div id="local"></div>
+        <h2>Загруженные районы</h2><div id="regions"></div>
+        <button class="outline" data-action="home"><i data-icon="home"></i> К началу карты</button>
+      </div>
+      <footer><span id="map-status"></span><br>© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">Участники OpenStreetMap</a></footer>
+      </div>
+    </aside>
+    <div id="atlas-tools" class="glass bar">
+      <button data-action="zoomIn" title="Приблизить"><i data-icon="plus"></i></button>
+      <button data-action="zoomOut" title="Отдалить"><i data-icon="minus"></i></button>
+      <button data-action="here" title="Моё положение"><i data-icon="locate"></i></button>
+      <button data-action="extent" title="Показать все районы"><i data-icon="expand"></i></button>
+    </div>
+    <div id="scale"></div>
+    <div id="legend" class="glass"><span>Улицы</span><span>Ж/д</span><span>Вода</span><span>Парки</span></div>
+    <a class="attribution" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© Участники OpenStreetMap</a>
+  </section>
+  <div id="loading" role="status" aria-live="polite">
+    <div class="load-skyline" aria-hidden="true"></div>
+    <span class="brand"><i data-icon="mark"></i> Kvartal</span>
+    <span id="load-destination"></span>
+    <div class="progress"><div></div></div>
+    <span id="load-text">Загружаю карту</span>
+    <div class="action-row" id="recovery" hidden><button data-action="retry">Повторить</button><button data-action="home">К началу карты</button></div>
+    <button id="cancel" data-action="cancel" hidden>Вернуться</button>
+    <noscript>Для запуска игры нужен JavaScript.</noscript>
+  </div>
+  <script type="module" src="./district/game.js"></script>
+</body>
+</html>
