@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -91,7 +93,7 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.10"
-        val localProps = java.util.Properties().apply {
+        val localProps = Properties().apply {
             val f = rootProject.file("local.properties")
             if (f.isFile) f.inputStream().use { load(it) }
         }
