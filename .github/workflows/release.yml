@@ -65,38 +65,6 @@ jobs:
           name: Kvartal-windows-x64
           path: dist/Kvartal-windows-x64.zip
 
-  build-macos:
-    name: macOS DMG
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install ".[desktop]" pyinstaller
-
-      - name: Build with PyInstaller
-        env:
-          KVARTAL_VERSION: ${{ github.ref_name }}
-        run: pyinstaller --noconfirm packaging/kvartal.spec
-
-      - name: Package DMG
-        run: |
-          mkdir -p build/dmg
-          cp -R dist/Kvartal.app build/dmg/
-          ln -s /Applications build/dmg/Applications
-          hdiutil create -volname "Kvartal" -srcfolder build/dmg -ov -format UDZO dist/Kvartal-macos-arm64.dmg
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Kvartal-macos-arm64
-          path: dist/Kvartal-macos-arm64.dmg
-
   build-android:
     name: Android APK
     runs-on: ubuntu-latest
@@ -137,8 +105,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-windows, build-macos, build-android]
-    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-linux.result == 'success' && needs.build-windows.result == 'success' && needs.build-android.result == 'success'
+    needs: [build-linux, build-windows, build-android]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
