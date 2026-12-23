@@ -177,10 +177,11 @@ def _fast_worker_loop() -> None:
                     req_prio = _FAST_PENDING[best_key]
                     cx, cy = best_key
                     tier, _ = _fast_chunk_score_locked(cx, cy, req_prio)
-                    # While the player's own urgent chunk (tier 0) is building, let it have
-                    # full CPU/GIL and network bandwidth instead of contending with neighbors.
-                    if _FAST_URGENT_BUILDING and tier > 0:
-                        _FAST_COND.wait(timeout=0.5)
+                    # While the player's own urgent chunk (tier 0) is building, allow at most one
+                    # neighbor worker to prefetch in parallel (e.g. during network I/O) without
+                    # saturating the GIL.
+                    if _FAST_URGENT_BUILDING and tier > 0 and len(_FAST_BUILDING) >= 2:
+                        _FAST_COND.wait(timeout=0.25)
                         continue
                     _FAST_PENDING.pop(best_key)
                     if (
@@ -759,8 +760,27 @@ class ChunkHTTPHandler(SimpleHTTPRequestHandler):
                 return
 
             _enqueue_fast(cx, cy, priority=prio)
-            with _STATE_LOCK:
+            # Long-poll briefly so the browser receives 200 OK within <1ms of completion
+            # instead of waiting on 202 polling intervals.
+            wait_s = 6.0 if prio == 0 else 3.0
+            deadline = time.monotonic() + wait_s
+            with _FAST_COND:
+                while True:
+                    if (cx, cy) in _FAILED or hq_file.exists() or fast_file.exists():
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    _FAST_COND.wait(timeout=min(rem, 0.5))
                 err = _FAILED.get((cx, cy))
+
+            if hq_file.exists():
+                self._send_chunk_file(hq_file, "hq")
+                return
+            if fast_file.exists():
+                _enqueue_hq(cx, cy)
+                self._send_chunk_file(fast_file, "fast")
+                return
             if err:
                 self._send_json(500, {"status": "error", "cx": cx, "cy": cy, "error": err})
             else:

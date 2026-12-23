@@ -4,12 +4,18 @@ from functools import lru_cache
 from data_core.config import read_json_cache
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=8)
 def _extract(w, s, e, n):
+    from data_core.fetchers.osm import find_disk_macro_elements, get_cached_osm_elements
+    mem = get_cached_osm_elements(w, s, e, n)
+    if mem is not None:
+        return mem
     raw = read_json_cache("osm", f"osm_v06p_{w-.0035:.5f}_{s-.002:.5f}_{e+.0035:.5f}_{n+.002:.5f}")
     if not raw:
         raw = read_json_cache("osm", f"osm_v06_{w:.5f}_{s:.5f}_{e:.5f}_{n:.5f}")
-    return (raw or {}).get('elements',[])
+    if raw:
+        return raw.get('elements', [])
+    return find_disk_macro_elements(w, s, e, n) or []
 
 
 @lru_cache(maxsize=256)

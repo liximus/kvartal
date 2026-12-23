@@ -18,7 +18,7 @@ from data_core.config import (
     write_bytes_cache,
 )
 
-SAT_ZOOM = min(19, max(15, int(os.environ.get("MAP_IMAGERY_ZOOM", "18"))))
+SAT_ZOOM = min(19, max(15, int(os.environ.get("MAP_IMAGERY_ZOOM", "17"))))
 
 
 def _latlon_to_tile_f(lat: float, lon: float, z: int) -> tuple[float, float]:
@@ -51,6 +51,22 @@ class SatelliteImage:
         yn = ((py + self.py0) / 256 + self.ty0) / n
         lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2*yn))))
         return self.proj.latlon_to_m(lat, lon)
+
+    def px_to_m_batch(self, pxs: np.ndarray, pys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        px_a = np.asarray(pxs, dtype=np.float64)
+        py_a = np.asarray(pys, dtype=np.float64)
+        if px_a.size == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        if hasattr(self.proj, "_to_utm") and hasattr(self.proj, "_ox") and hasattr(self.proj, "_oy"):
+            n = float(2 ** self.zoom)
+            lons = ((px_a + self.px0) / 256.0 + self.tx0) * 360.0 / n - 180.0
+            yn = ((py_a + self.py0) / 256.0 + self.ty0) / n
+            lats = np.degrees(np.arctan(np.sinh(math.pi * (1.0 - 2.0 * yn))))
+            ux, uy = self.proj._to_utm.transform(lons, lats)
+            return ux - self.proj._ox, uy - self.proj._oy
+        out = [self.px_to_m(float(x), float(y)) for x, y in zip(px_a, py_a)]
+        arr = np.asarray(out, dtype=np.float64)
+        return arr[:, 0], arr[:, 1]
 
     def m_to_px(self, x: float, y: float) -> tuple[float, float]:
         lat, lon = self.proj.m_to_latlon(x, y)

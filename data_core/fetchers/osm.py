@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import collections
 import concurrent.futures
 import functools
 import json
@@ -120,6 +121,220 @@ def _expand_local(raw, bbox):
 
 
 _OSM_SESSION: requests.Session | None = None
+_OSM_MEM_LOCK = threading.Lock()
+_OSM_MEM_CACHE: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
+_OSM_MEM_MAX = 16
+_CHUNK_OSM_MEM_CACHE: collections.OrderedDict[tuple[float, float, float, float], list[dict[str, Any]]] = collections.OrderedDict()
+_CHUNK_OSM_MEM_MAX = 32
+_OSM_FETCH_LOCKS_GUARD = threading.Lock()
+_OSM_FETCH_LOCKS: dict[str, threading.Lock] = {}
+_DENSE_MACRO_KEYS: set[str] = set()
+
+
+def _get_osm_fetch_lock(key: str) -> threading.Lock:
+    with _OSM_FETCH_LOCKS_GUARD:
+        lock = _OSM_FETCH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _OSM_FETCH_LOCKS[key] = lock
+        return lock
+
+
+def _mem_get(key: str) -> dict[str, Any] | None:
+    with _OSM_MEM_LOCK:
+        val = _OSM_MEM_CACHE.get(key)
+        if val is not None:
+            _OSM_MEM_CACHE.move_to_end(key)
+        return val
+
+
+def _mem_put(key: str, data: dict[str, Any]) -> None:
+    with _OSM_MEM_LOCK:
+        _OSM_MEM_CACHE[key] = data
+        _OSM_MEM_CACHE.move_to_end(key)
+        while len(_OSM_MEM_CACHE) > _OSM_MEM_MAX:
+            _OSM_MEM_CACHE.popitem(last=False)
+
+
+def _chunk_bbox_key(w: float, s: float, e: float, n: float) -> tuple[float, float, float, float]:
+    return (round(w, 5), round(s, 5), round(e, 5), round(n, 5))
+
+
+def _chunk_mem_put(w: float, s: float, e: float, n: float, elements: list[dict[str, Any]]) -> None:
+    k = _chunk_bbox_key(w, s, e, n)
+    with _OSM_MEM_LOCK:
+        _CHUNK_OSM_MEM_CACHE[k] = elements
+        _CHUNK_OSM_MEM_CACHE.move_to_end(k)
+        while len(_CHUNK_OSM_MEM_CACHE) > _CHUNK_OSM_MEM_MAX:
+            _CHUNK_OSM_MEM_CACHE.popitem(last=False)
+
+
+def get_cached_osm_elements(w: float, s: float, e: float, n: float) -> list[dict[str, Any]] | None:
+    """Fast RAM lookup of OSM elements covering a chunk bbox (supports 2x2 macro-tiles)."""
+    k = _chunk_bbox_key(w, s, e, n)
+    with _OSM_MEM_LOCK:
+        hit = _CHUNK_OSM_MEM_CACHE.get(k)
+        if hit is not None:
+            _CHUNK_OSM_MEM_CACHE.move_to_end(k)
+            return hit
+        for data in reversed(_OSM_MEM_CACHE.values()):
+            mb = data.get("_macro_bounds")
+            if mb and mb[0] <= w and mb[1] <= s and mb[2] >= e and mb[3] >= n:
+                sliced = _slice_osm_elements(data, w - 0.0035, s - 0.0020, e + 0.0035, n + 0.0020)
+                _CHUNK_OSM_MEM_CACHE[k] = sliced
+                _CHUNK_OSM_MEM_CACHE.move_to_end(k)
+                while len(_CHUNK_OSM_MEM_CACHE) > _CHUNK_OSM_MEM_MAX:
+                    _CHUNK_OSM_MEM_CACHE.popitem(last=False)
+                return sliced
+    return None
+
+
+def find_disk_macro_elements(w: float, s: float, e: float, n: float) -> list[dict[str, Any]] | None:
+    """Fallback disk lookup when a chunk was built from a 2x2 macro-tile before a server restart."""
+    qw, qs, qe, qn = w - 0.0035, s - 0.0020, e + 0.0035, n + 0.0020
+    for x0, y0, x1, y1, path in _extract_bounds(CACHE_DIR / "osm"):
+        if x0 <= w + 1e-4 and y0 <= s + 1e-4 and x1 >= e - 1e-4 and y1 >= n - 1e-4:
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(raw, dict) and isinstance(raw.get("elements"), list):
+                raw["_macro_bounds"] = (x0, y0, x1, y1)
+                _mem_put(path.stem, raw)
+                sliced = _slice_osm_elements(raw, qw, qs, qe, qn)
+                _chunk_mem_put(w, s, e, n, sliced)
+                return sliced
+    return None
+
+
+def _slice_osm_elements(
+    raw: dict[str, Any],
+    q_west: float,
+    q_south: float,
+    q_east: float,
+    q_north: float,
+) -> list[dict[str, Any]]:
+    """Extracts the subset of OSM elements overlapping [q_west..q_east] x [q_south..q_north],
+    preserving full ways and multipolygon relation members just like OSM API v0.6 /map."""
+    els = raw.get("elements") or []
+    nodes: dict[int, dict[str, Any]] = {}
+    in_box_nids: set[int] = set()
+    ways: dict[int, dict[str, Any]] = {}
+    rels: list[dict[str, Any]] = []
+
+    for e in els:
+        et = e.get("type")
+        if et == "node":
+            nid = e["id"]
+            nodes[nid] = e
+            lat = e.get("lat")
+            lon = e.get("lon")
+            if lat is not None and lon is not None and q_south <= lat <= q_north and q_west <= lon <= q_east:
+                in_box_nids.add(nid)
+        elif et == "way":
+            ways[e["id"]] = e
+        elif et == "relation":
+            rels.append(e)
+
+    kept_nids = set(in_box_nids)
+    kept_wids: set[int] = set()
+    for wid, w in ways.items():
+        wnodes = w.get("nodes")
+        if wnodes and not in_box_nids.isdisjoint(wnodes):
+            kept_wids.add(wid)
+            kept_nids.update(wnodes)
+
+    kept_rels: list[dict[str, Any]] = []
+    extra_wids: set[int] = set()
+    for r in rels:
+        members = r.get("members") or []
+        hit = False
+        for m in members:
+            mt = m.get("type")
+            ref = m.get("ref")
+            if (mt == "way" and ref in kept_wids) or (mt == "node" and ref in kept_nids):
+                hit = True
+                break
+        if hit:
+            kept_rels.append(r)
+            if (r.get("tags") or {}).get("type") == "multipolygon":
+                for m in members:
+                    if m.get("type") == "way":
+                        ref = m.get("ref")
+                        if ref in ways and ref not in kept_wids:
+                            extra_wids.add(ref)
+
+    if extra_wids:
+        kept_wids.update(extra_wids)
+        for wid in extra_wids:
+            kept_nids.update(ways[wid].get("nodes") or ())
+
+    out: list[dict[str, Any]] = [nodes[nid] for nid in kept_nids if nid in nodes]
+    out.extend(ways[wid] for wid in kept_wids)
+    out.extend(kept_rels)
+    return out
+
+
+def _macro_bbox_for_proj(proj: LocalProjector | None) -> tuple[float, float, float, float, str] | None:
+    """Computes the 2x2 chunk macro-tile padded WGS84 bbox when proj is a ChunkProjector."""
+    if proj is None or not (hasattr(proj, "cx") and hasattr(proj, "cy") and hasattr(proj, "chunk_size_m")):
+        return None
+    mx = proj.cx // 2
+    my = proj.cy // 2
+    s = float(proj.chunk_size_m)
+    half = s * 0.5
+    min_x = (2 * mx) * s - half
+    max_x = (2 * mx + 1) * s + half
+    min_y = (2 * my) * s - half
+    max_y = (2 * my + 1) * s + half
+    lats, lons = zip(*(proj.m_to_latlon(x, y) for x in (min_x, max_x) for y in (min_y, max_y)))
+    pad_lat = 0.00215
+    pad_lon = 0.00375
+    mw = round(min(lons) - pad_lon, 5)
+    ms = round(min(lats) - pad_lat, 5)
+    me = round(max(lons) + pad_lon, 5)
+    mn = round(max(lats) + pad_lat, 5)
+    key = f"osm_v06m2_{mw:.5f}_{ms:.5f}_{me:.5f}_{mn:.5f}"
+    return mw, ms, me, mn, key
+
+
+def _download_osm_bbox(
+    q_west: float,
+    q_south: float,
+    q_east: float,
+    q_north: float,
+    tile_id: str,
+    *,
+    allow_400_fallback: bool = False,
+) -> dict[str, Any] | None:
+    url = (
+        "https://api.openstreetmap.org/api/0.6/map.json"
+        f"?bbox={q_west:.6f},{q_south:.6f},{q_east:.6f},{q_north:.6f}"
+    )
+    t0 = time.time()
+    sess = _get_osm_session()
+    r = None
+    for attempt in range(2):
+        try:
+            r = sess.get(url, timeout=(8, 20))
+            if allow_400_fallback and r.status_code == 400:
+                return None
+            if r.status_code in (429, 502, 503, 504) and attempt == 0:
+                time.sleep(1.5)
+                continue
+            r.raise_for_status()
+            break
+        except requests.RequestException:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
+    assert r is not None
+    data = r.json()
+    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
+        raise ValueError(f"Invalid OSM map response for {tile_id}")
+    data["_meta"] = {"source": "osm_api_v06", "fetch_s": round(time.time() - t0, 2), "bytes": len(r.content)}
+    return data
 
 
 def _get_osm_session() -> requests.Session:
@@ -134,10 +349,10 @@ def _get_osm_session() -> requests.Session:
     return _OSM_SESSION
 
 
-def fetch_osm_raw(bbox: TileBBox) -> dict[str, Any]:
-    """Fetches OSM elements for bbox via official OSM API v0.6 with disk cache.
-    Pads the query bbox by ~220m so long straight roads/paths/railways whose nodes sit outside
-    a 500m chunk are still returned by map.json before exact metric clipping."""
+def fetch_osm_raw(bbox: TileBBox, proj: LocalProjector | None = None) -> dict[str, Any]:
+    """Fetches OSM elements for bbox via official OSM API v0.6 with disk + RAM cache.
+    Uses 2x2 chunk macro-tiles when possible to cut OSM API requests by ~4x during travel,
+    automatically falling back to single-chunk queries in ultra-dense downtown areas (>50k nodes)."""
     pad_lat = 0.0020
     pad_lon = 0.0035
     q_west = bbox.west - pad_lon
@@ -146,43 +361,66 @@ def fetch_osm_raw(bbox: TileBBox) -> dict[str, Any]:
     q_north = bbox.north + pad_lat
 
     cache_key = f"osm_v06p_{q_west:.5f}_{q_south:.5f}_{q_east:.5f}_{q_north:.5f}"
+    mem_hit = _mem_get(cache_key)
+    if mem_hit is not None:
+        _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, mem_hit["elements"])
+        return mem_hit
+
     cached = read_json_cache("osm", cache_key)
     if isinstance(cached, dict) and isinstance(cached.get("elements"), list):
+        _mem_put(cache_key, cached)
+        _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, cached["elements"])
         return cached
+
     old_key = f"osm_v06_{bbox.west:.5f}_{bbox.south:.5f}_{bbox.east:.5f}_{bbox.north:.5f}"
     legacy = read_json_cache("osm", old_key)
     if isinstance(legacy, dict) and isinstance(legacy.get("elements"), list):
-        return _expand_local(legacy, bbox)
+        expanded = _expand_local(legacy, bbox)
+        _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, expanded["elements"])
+        return expanded
+
+    # Try 2x2 chunk macro-tile (covers 4 chunks in 1 OSM HTTP request!)
+    macro = _macro_bbox_for_proj(proj)
+    if macro is not None:
+        mw, ms, me, mn, macro_key = macro
+        if macro_key not in _DENSE_MACRO_KEYS:
+            with _get_osm_fetch_lock(macro_key):
+                macro_data = _mem_get(macro_key)
+                if macro_data is None:
+                    macro_cached = read_json_cache("osm", macro_key)
+                    if isinstance(macro_cached, dict) and isinstance(macro_cached.get("elements"), list):
+                        macro_cached["_macro_bounds"] = (mw, ms, me, mn)
+                        _mem_put(macro_key, macro_cached)
+                        macro_data = macro_cached
+                if macro_data is None and not offline() and macro_key not in _DENSE_MACRO_KEYS:
+                    downloaded = _download_osm_bbox(mw, ms, me, mn, bbox.tile_id, allow_400_fallback=True)
+                    if downloaded is None:
+                        _DENSE_MACRO_KEYS.add(macro_key)
+                    else:
+                        write_json_cache("osm", macro_key, downloaded)
+                        downloaded["_macro_bounds"] = (mw, ms, me, mn)
+                        _mem_put(macro_key, downloaded)
+                        macro_data = downloaded
+                if macro_data is not None:
+                    sliced_els = _slice_osm_elements(macro_data, q_west, q_south, q_east, q_north)
+                    _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, sliced_els)
+                    return {"elements": sliced_els, "_meta": macro_data.get("_meta", {})}
+
     if offline():
         raise FileNotFoundError(f"No cached OSM extract for {bbox.tile_id}")
 
-    url = (
-        "https://api.openstreetmap.org/api/0.6/map.json"
-        f"?bbox={q_west:.6f},{q_south:.6f},{q_east:.6f},{q_north:.6f}"
-    )
-    t0 = time.time()
-    sess = _get_osm_session()
-    r = None
-    for attempt in range(2):
-        try:
-            r = sess.get(url, timeout=(8, 18))
-            if r.status_code in (429, 502, 503, 504) and attempt == 0:
-                time.sleep(1.5)
-                continue
-            r.raise_for_status()
-            break
-        except requests.RequestException:
-            if attempt == 0:
-                time.sleep(1.5)
-                continue
-            raise
-    assert r is not None
-    data = r.json()
-    if not isinstance(data, dict) or not isinstance(data.get("elements"), list):
-        raise ValueError(f"Invalid OSM map response for {bbox.tile_id}")
-    data["_meta"] = {"source": "osm_api_v06", "fetch_s": round(time.time() - t0, 2), "bytes": len(r.content)}
-    write_json_cache("osm", cache_key, data)
-    return data
+    with _get_osm_fetch_lock(cache_key):
+        cached = read_json_cache("osm", cache_key)
+        if isinstance(cached, dict) and isinstance(cached.get("elements"), list):
+            _mem_put(cache_key, cached)
+            _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, cached["elements"])
+            return cached
+        data = _download_osm_bbox(q_west, q_south, q_east, q_north, bbox.tile_id, allow_400_fallback=False)
+        assert data is not None
+        write_json_cache("osm", cache_key, data)
+        _mem_put(cache_key, data)
+        _chunk_mem_put(bbox.west, bbox.south, bbox.east, bbox.north, data["elements"])
+        return data
 
 
 def _parse_float(val: Any) -> float | None:
@@ -456,7 +694,7 @@ def _clip_line(line: LineString, clip_box: Polygon) -> list[list[list[float]]]:
 def extract_osm_features(bbox: TileBBox, proj: LocalProjector, *, raw=None) -> dict[str, Any]:
     """Extracts buildings and rich urban micro-details in local metric coordinates."""
     if raw is None:
-        raw = fetch_osm_raw(bbox)
+        raw = fetch_osm_raw(bbox, proj=proj)
     els = [e for e in raw.get("elements", []) if isinstance(e, dict)
            and e.get("type") in ("node", "way", "relation") and "id" in e]
 
