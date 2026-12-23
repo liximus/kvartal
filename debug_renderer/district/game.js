@@ -48,7 +48,7 @@ function notify(msg) {
 function defaultSettings(){
   const mobile=isTouchDevice();
   const motion=!matchMedia('(prefers-reduced-motion: reduce)').matches;
-  return {quality:mobile?0:1,weather:'golden',adaptive:true,shadows:true,ao:!mobile,grade:!mobile,trees:true,
+  return {quality:1,weather:'golden',adaptive:true,shadows:true,ao:!mobile,grade:!mobile,trees:true,
     audio:true,voice:true,volume:.7,carStyle:'gt',traffic:1,accel:1,steering:1,sensitivity:1,
     invertY:false,sprintMode:'hold',crouchMode:'hold',doubleTapFly:true,touchpad:false,touchpadInvert:false,
     bob:motion,motion,thirdPerson:false,touch:mobile,touchScale:1,touchOpacity:.86,touchSensitivity:1,

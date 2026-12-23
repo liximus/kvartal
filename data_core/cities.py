@@ -86,6 +86,8 @@ def activate(lat, lon, offline, hq, workers):
         if not hq:
             args.append("--no-hq")
         popen_kwargs = dict(cwd=ROOT_DIR, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        if getattr(sys, "frozen", False) or sys.platform == "win32":
+            popen_kwargs["stderr"] = subprocess.DEVNULL
         if sys.platform == "win32":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = subprocess.Popen(args, **popen_kwargs)
@@ -127,12 +129,21 @@ def forward(handler, token, path, body=None):
 
 
 def run_worker(argv=None):
-    def monitor():
-        sys.stdin.buffer.read()
-        os._exit(0)
-    threading.Thread(target=monitor, daemon=True).start()
+    if sys.stdin is not None and hasattr(sys.stdin, "buffer"):
+        def monitor():
+            try:
+                sys.stdin.buffer.read()
+            except OSError:
+                pass
+            os._exit(0)
+        threading.Thread(target=monitor, daemon=True).start()
     pipe = sys.stdout
-    sys.stdout = sys.stderr
+    if getattr(sys, "frozen", False) or sys.stderr is None:
+        devnull = open(os.devnull, "w", encoding="utf-8", errors="replace")
+        sys.stdout = devnull
+        sys.stderr = devnull
+    else:
+        sys.stdout = sys.stderr
     from data_core.chunk_server import main
     main(argv, on_ready=lambda port: print(port, file=pipe, flush=True))
 
