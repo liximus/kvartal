@@ -56,6 +56,37 @@ class SatelliteImage:
         lat, lon = self.proj.m_to_latlon(x, y)
         return self.latlon_to_px(lat, lon)
 
+    def m_to_px_batch(self, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        xs_a = np.asarray(xs, dtype=np.float64)
+        ys_a = np.asarray(ys, dtype=np.float64)
+        if xs_a.size == 0:
+            return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+        if hasattr(self.proj, "_to_wgs") and hasattr(self.proj, "_ox") and hasattr(self.proj, "_oy"):
+            lons, lats = self.proj._to_wgs.transform(xs_a + self.proj._ox, ys_a + self.proj._oy)
+            n = float(2 ** self.zoom)
+            lat_r = np.radians(lats)
+            xf = (lons + 180.0) / 360.0 * n
+            yf = (1.0 - np.arcsinh(np.tan(lat_r)) / math.pi) / 2.0 * n
+            return (xf - self.tx0) * 256.0 - self.px0, (yf - self.ty0) * 256.0 - self.py0
+        out = [self.m_to_px(float(x), float(y)) for x, y in zip(xs_a, ys_a)]
+        arr = np.asarray(out, dtype=np.float64)
+        return arr[:, 0], arr[:, 1]
+
+
+_ESRI_SESSION: requests.Session | None = None
+
+
+def _get_esri_session() -> requests.Session:
+    global _ESRI_SESSION
+    if _ESRI_SESSION is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update({"User-Agent": "3d-map-core/0.1"})
+        _ESRI_SESSION = sess
+    return _ESRI_SESSION
+
 
 def fetch_esri_satellite(
     bbox: TileBBox,
@@ -74,11 +105,7 @@ def fetch_esri_satellite(
     ty0, ty1 = int(y1_f), int(y0_f)
 
     coords = [(tx, ty) for tx in range(tx0, tx1 + 1) for ty in range(ty0, ty1 + 1)]
-    sess = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
-    sess.mount("https://", adapter)
-    sess.mount("http://", adapter)
-    sess.headers.update({"User-Agent": "3d-map-core/0.1"})
+    sess = _get_esri_session()
 
     def get_tile(xy: tuple[int, int]) -> tuple[int, int, np.ndarray]:
         tx, ty = xy
@@ -109,13 +136,10 @@ def fetch_esri_satellite(
     H_full = (ty1 - ty0 + 1) * 256
     canvas = np.zeros((H_full, W_full, 3), dtype=np.uint8)
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            for tx, ty, im in ex.map(get_tile, coords):
-                ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
-                canvas[oy : oy + 256, ox : ox + 256] = im
-    finally:
-        sess.close()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        for tx, ty, im in ex.map(get_tile, coords):
+            ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
+            canvas[oy : oy + 256, ox : ox + 256] = im
 
     px0 = int(round((x0_f - tx0) * 256))
     px1 = int(round((x1_f - tx0) * 256))

@@ -174,15 +174,21 @@ def _fast_worker_loop() -> None:
                         _FAST_PENDING.keys(),
                         key=lambda k: _fast_chunk_score_locked(k[0], k[1], _FAST_PENDING[k]),
                     )
-                    req_prio = _FAST_PENDING.pop(best_key)
+                    req_prio = _FAST_PENDING[best_key]
                     cx, cy = best_key
+                    tier, _ = _fast_chunk_score_locked(cx, cy, req_prio)
+                    # While the player's own urgent chunk (tier 0) is building, let it have
+                    # full CPU/GIL and network bandwidth instead of contending with neighbors.
+                    if _FAST_URGENT_BUILDING and tier > 0:
+                        _FAST_COND.wait(timeout=0.5)
+                        continue
+                    _FAST_PENDING.pop(best_key)
                     if (
                         best_key in _FAST_BUILDING
                         or chunk_file_path(cx, cy, CHUNKS_DIR).exists()
                         or chunk_fast_file_path(cx, cy, CHUNKS_DIR).exists()
                     ):
                         continue
-                    tier, _ = _fast_chunk_score_locked(cx, cy, req_prio)
                     is_urgent = (tier == 0)
                     _FAST_BUILDING.add(best_key)
                     if is_urgent:
@@ -866,7 +872,8 @@ def main(argv: list[str] | None = None, on_ready=None, on_server=None) -> None:
     _FAST_WORKERS = max(1, min(6, int(args.workers)))
 
     os.chdir(ROOT_DIR)
-    threading.Thread(target=cached_regions, name="local-search", daemon=True).start()
+    if not os.getenv("MAP_CITY_CHILD"):
+        threading.Thread(target=cached_regions, name="local-search", daemon=True).start()
     server = MapServer((args.host, args.port), ChunkHTTPHandler)
     print(f"[chunk-server] Serving {ROOT_DIR} on http://{args.host}:{args.port} (fast_workers={_FAST_WORKERS})")
     print(f"[chunk-server] Viewer: http://{args.host}:{args.port}/debug_renderer/hq_slice.html")

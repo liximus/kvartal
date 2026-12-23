@@ -5,14 +5,73 @@ from typing import Any
 
 import cv2
 import numpy as np
+import shapely
 from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import unary_union
 
 from data_core.fetchers.sat_esri import SatelliteImage
 
+_HAS_CONTAINS_XY = hasattr(shapely, "contains_xy")
+
+
+def _sat_m_to_px_batch(sat: SatelliteImage, xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    fn = getattr(sat, "m_to_px_batch", None)
+    if fn is not None:
+        return fn(xs, ys)
+    if xs.size == 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    out = np.asarray([sat.m_to_px(float(x), float(y)) for x, y in zip(xs, ys)], dtype=np.float64)
+    return out[:, 0], out[:, 1]
+
+
+def _coords_to_sat_pts(coords, sat: SatelliteImage, dx: float = 0.0, dy: float = 0.0, scale: float = 1.0) -> np.ndarray:
+    arr = np.asarray(coords, dtype=np.float64)
+    if arr.size == 0:
+        return np.empty((0, 2), dtype=np.int32)
+    px, py = _sat_m_to_px_batch(sat, arr[:, 0] + dx, arr[:, 1] + dy)
+    if scale != 1.0:
+        px = px / scale
+        py = py / scale
+    return np.rint(np.column_stack((px, py))).astype(np.int32)
+
 
 def _poly_m_to_sat_pts(poly: Polygon, sat: SatelliteImage) -> np.ndarray:
-    return np.round(np.array([sat.m_to_px(x, y) for x, y in poly.exterior.coords])).astype(np.int32)
+    return _coords_to_sat_pts(poly.exterior.coords, sat)
+
+
+class _BuildingGrid:
+    """Fast O(1) spatial hash of building bboxes to skip distant wall-distance queries."""
+
+    __slots__ = ("_cells", "_step", "_polys")
+
+    def __init__(self, polys: list[Polygon], pad_m: float = 5.2, step_m: float = 16.0):
+        self._polys = polys
+        self._step = step_m
+        cells: dict[tuple[int, int], list[tuple[float, float, float, float, Polygon]]] = {}
+        for p in polys:
+            minx, miny, maxx, maxy = p.bounds
+            ex0, ey0, ex1, ey1 = minx - pad_m, miny - pad_m, maxx + pad_m, maxy + pad_m
+            rec = (ex0, ey0, ex1, ey1, p)
+            gx0, gx1 = int(ex0 // step_m), int(ex1 // step_m)
+            gy0, gy1 = int(ey0 // step_m), int(ey1 // step_m)
+            for gx in range(gx0, gx1 + 1):
+                for gy in range(gy0, gy1 + 1):
+                    cells.setdefault((gx, gy), []).append(rec)
+        self._cells = cells
+
+    def nearby_wall_dist(self, xm: float, ym: float, pt: Point | None = None) -> float | None:
+        cands = self._cells.get((int(xm // self._step), int(ym // self._step)))
+        if not cands:
+            return None
+        best = None
+        for ex0, ey0, ex1, ey1, poly in cands:
+            if ex0 <= xm <= ex1 and ey0 <= ym <= ey1:
+                if pt is None:
+                    pt = Point(xm, ym)
+                d = poly.distance(pt)
+                if best is None or d < best:
+                    best = d
+        return best
 
 
 def estimate_satellite_parallax(
@@ -137,8 +196,11 @@ def _estimate_tree_height(xm: float, ym: float, radius_m: float, in_forest: bool
             h = 9.5 + ((tier - 0.22) / 0.48) * 6.0 + (radius_m - 2.0) * 0.45 + jitter * 0.6
         else:
             h = 15.5 + ((tier - 0.70) / 0.30) * 7.5 + (radius_m - 2.2) * 0.5 + jitter * 0.7
-        return round(float(np.clip(h, 4.5, 23.0)), 2)
-    return round(float(np.clip(radius_m * 3.2 + 1.8 + jitter * 1.4, 4.5, 15.5)), 2)
+        h = 4.5 if h < 4.5 else (23.0 if h > 23.0 else h)
+        return round(h, 2)
+    h = radius_m * 3.2 + 1.8 + jitter * 1.4
+    h = 4.5 if h < 4.5 else (15.5 if h > 15.5 else h)
+    return round(h, 2)
 
 
 def _estimate_trunk_scale(xm: float, ym: float, radius_m: float, height_m: float, in_forest: bool = False) -> float:
@@ -147,7 +209,9 @@ def _estimate_trunk_scale(xm: float, ym: float, radius_m: float, height_m: float
     if in_forest and height_m < 8.0:
         base *= 0.85
     jitter = (h_seed - 0.5) * 0.38
-    return round(float(np.clip(base + jitter, 0.65, 1.65)), 2)
+    v = base + jitter
+    v = 0.65 if v < 0.65 else (1.65 if v > 1.65 else v)
+    return round(v, 2)
 
 
 def detect_trees_v4(
@@ -173,7 +237,7 @@ def detect_trees_v4(
     bld_polys = [b["poly_m"] for b in osm_data["buildings"] if b.get("poly_m") is not None]
     bld_polys.extend(osm_data.get("neighbor_buildings", ()))
     from shapely import STRtree, prepare
-    building_tree = STRtree(bld_polys) if bld_polys else None
+    bld_grid = _BuildingGrid(bld_polys) if bld_polys else None
 
     road_bufs = []
     path_bufs = []
@@ -185,11 +249,19 @@ def detect_trees_v4(
         else:
             path_bufs.append(LineString(rd["coords_m"]).buffer(max(1.2, rd["width_m"] * 0.5) + 0.4))
     road_union = unary_union(road_bufs) if road_bufs else None
-    if road_union is not None:
+    road_bounds = None
+    if road_union is not None and not road_union.is_empty:
         prepare(road_union)
+        road_bounds = road_union.bounds
+    else:
+        road_union = None
     path_union = unary_union(path_bufs) if path_bufs else None
-    if path_union is not None:
+    path_bounds = None
+    if path_union is not None and not path_union.is_empty:
         prepare(path_union)
+        path_bounds = path_union.bounds
+    else:
+        path_union = None
 
     # Forest / wood / scrub / park polygons from OSM green_areas
     forest_records: list[tuple[Polygon, str | None]] = []
@@ -244,9 +316,8 @@ def detect_trees_v4(
         g = poly.buffer(0.8)
         geoms = [g] if g.geom_type == "Polygon" else [p for p in getattr(g, "geoms", []) if p.geom_type == "Polygon"]
         for p in geoms:
-            pts = np.round(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in p.exterior.coords])).astype(np.int32)
-            rings = [pts] + [np.rint([sat.m_to_px(x+parallax_dx_m, y+parallax_dy_m)
-                                    for x, y in hole.coords]).astype(np.int32) for hole in p.interiors]
+            pts = _coords_to_sat_pts(p.exterior.coords, sat, parallax_dx_m, parallax_dy_m)
+            rings = [pts] + [_coords_to_sat_pts(hole.coords, sat, parallax_dx_m, parallax_dy_m) for hole in p.interiors]
             cv2.fillPoly(excl, rings, 255)
 
     for w in osm_data["water"]:
@@ -255,18 +326,18 @@ def detect_trees_v4(
             cv2.fillPoly(excl, [_poly_m_to_sat_pts(p, sat)], 255)
 
     for pl in osm_data["platforms"]:
-        pts = np.round(np.array([sat.m_to_px(x, y) for x, y in pl["polygon_m"]])).astype(np.int32)
+        pts = _coords_to_sat_pts(pl["polygon_m"], sat)
         if len(pts) >= 3:
             cv2.fillPoly(excl, [pts], 255)
 
     for rd in osm_data["roads"]:
-        pts = np.round(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in rd["coords_m"]])).astype(np.int32)
+        pts = _coords_to_sat_pts(rd["coords_m"], sat, parallax_dx_m, parallax_dy_m)
         if len(pts) >= 2:
             thick = max(3, int(round((rd["width_m"] + 0.8) / m_per_px)))
             cv2.polylines(excl, [pts], False, 255, thickness=thick)
 
     for rw in osm_data["railways"]:
-        pts = np.round(np.array([sat.m_to_px(x, y) for x, y in rw["coords_m"]])).astype(np.int32)
+        pts = _coords_to_sat_pts(rw["coords_m"], sat)
         if len(pts) >= 2:
             thick = max(5, int(round(4.6 / m_per_px)))
             cv2.polylines(excl, [pts], False, 255, thickness=thick)
@@ -320,37 +391,75 @@ def detect_trees_v4(
     proj = sat.proj
     max_cell_r = 8.0 if is_urban else max(dedup_radius_m, 2.4)
 
+    def _is_too_close(xm: float, ym: float, dd2: float, cx: int, cy: int) -> bool:
+        for x in range(cx - 1, cx + 2):
+            for y in range(cy - 1, cy + 2):
+                bucket = cells.get((x, y))
+                if bucket:
+                    for ox, oy in bucket:
+                        dx = xm - ox
+                        dy = ym - oy
+                        if dx * dx + dy * dy < dd2:
+                            return True
+        return False
+
     def add(xm, ym, radius, source, tags=None, in_forest=False, forest_leaf=None, min_dist=None, reject_paths=False):
         xm, ym = round(xm, 2), round(ym, 2)
         if not (proj.min_x <= xm < proj.max_x and proj.min_y <= ym < proj.max_y):
             return
-        pt = Point(xm, ym)
-        if not in_forest:
-            f_hit, f_leaf = _forest_info(pt)
-            if f_hit:
-                in_forest = True
-                forest_leaf = forest_leaf or f_leaf
-        in_park = _in_park(pt)
-        if is_urban and not in_forest and not in_park and source != "osm":
-            if radius < 1.7:
-                return
-            dd = max(min_dist or 0.0, 8.0)
-        else:
+        cx_i, cy_i = int(xm // max_cell_r), int(ym // max_cell_r)
+        pt = None
+        if in_forest or not is_urban or source == "osm":
             dd = min_dist if min_dist is not None else (2.4 if in_forest else dedup_radius_m)
-        cell = int(xm // max_cell_r), int(ym // max_cell_r)
-        for x in range(cell[0] - 1, cell[0] + 2):
-            for y in range(cell[1] - 1, cell[1] + 2):
-                if any((xm - ox) ** 2 + (ym - oy) ** 2 < dd * dd for ox, oy in cells.get((x, y), ())):
-                    return
-        if road_union is not None and road_union.contains(pt):
-            return
-        if reject_paths and path_union is not None and path_union.contains(pt):
-            return
-        if building_tree is not None:
-            wall = bld_polys[building_tree.nearest(pt)].distance(pt)
-            if wall < 1.25:
+            if _is_too_close(xm, ym, dd * dd, cx_i, cy_i):
                 return
-            radius = min(radius, wall - .35)
+            if not in_forest and forest_tree is not None:
+                pt = Point(xm, ym)
+                f_hit, f_leaf = _forest_info(pt)
+                if f_hit:
+                    in_forest = True
+                    forest_leaf = forest_leaf or f_leaf
+                    if min_dist is None and 2.4 > dd:
+                        if _is_too_close(xm, ym, 2.4 * 2.4, cx_i, cy_i):
+                            return
+            in_park = False
+            if park_tree is not None:
+                if pt is None:
+                    pt = Point(xm, ym)
+                in_park = _in_park(pt)
+        else:
+            if forest_tree is not None or park_tree is not None:
+                pt = Point(xm, ym)
+            if forest_tree is not None:
+                f_hit, f_leaf = _forest_info(pt)
+                if f_hit:
+                    in_forest = True
+                    forest_leaf = forest_leaf or f_leaf
+            in_park = _in_park(pt) if park_tree is not None else False
+            if not in_forest and not in_park:
+                if radius < 1.7:
+                    return
+                dd = max(min_dist or 0.0, 8.0)
+            else:
+                dd = min_dist if min_dist is not None else (2.4 if in_forest else dedup_radius_m)
+            if _is_too_close(xm, ym, dd * dd, cx_i, cy_i):
+                return
+        if road_bounds is not None and road_bounds[0] <= xm <= road_bounds[2] and road_bounds[1] <= ym <= road_bounds[3]:
+            if pt is None:
+                pt = Point(xm, ym)
+            if road_union.contains(pt):
+                return
+        if reject_paths and path_bounds is not None and path_bounds[0] <= xm <= path_bounds[2] and path_bounds[1] <= ym <= path_bounds[3]:
+            if pt is None:
+                pt = Point(xm, ym)
+            if path_union.contains(pt):
+                return
+        if bld_grid is not None:
+            wall = bld_grid.nearby_wall_dist(xm, ym, pt)
+            if wall is not None:
+                if wall < 1.25:
+                    return
+                radius = min(radius, wall - .35)
         max_r = 4.6 if (in_forest or source == "osm") else 3.6
         r = round(max(0.9, min(max_r, radius)), 2)
         h_m = _estimate_tree_height(xm, ym, r, in_forest=in_forest)
@@ -373,7 +482,7 @@ def detect_trees_v4(
             rec["height_m"] = max(1.5, min(34.0, rec["height_m"]))
             rec["trunk_scale"] = _estimate_trunk_scale(xm, ym, r, rec["height_m"], in_forest=in_forest)
         trees.append(rec)
-        cells.setdefault(cell, []).append((xm, ym))
+        cells.setdefault((cx_i, cy_i), []).append((xm, ym))
 
     for tree in osm_data["osm_trees"]:
         add(tree["x"], tree["y"], (tree.get("diameter_m") or 5.6) / 2, "osm", tree)
@@ -408,23 +517,45 @@ def detect_trees_v4(
         gx1 = int(np.ceil(maxx / step_m))
         gy0 = int(np.floor(miny / step_m))
         gy1 = int(np.ceil(maxy / step_m))
+        xs_list: list[float] = []
+        ys_list: list[float] = []
+        jrs_list: list[float] = []
         for gx in range(gx0, gx1):
             for gy in range(gy0, gy1):
                 h_hex = hashlib.md5(f"inf_{source}_{gx}_{gy}".encode()).hexdigest()
                 jx = int(h_hex[:4], 16) / 0xFFFF
                 jy = int(h_hex[4:8], 16) / 0xFFFF
                 jr = int(h_hex[8:12], 16) / 0xFFFF
-                xm = (gx + 0.1 + jx * 0.8) * step_m
-                ym = (gy + 0.1 + jy * 0.8) * step_m
-                pt = Point(xm, ym)
-                if not poly.contains(pt):
-                    continue
-                px, py = sat.m_to_px(xm + parallax_dx_m, ym + parallax_dy_m)
-                ipx, ipy = int(round(px)), int(round(py))
-                if 0 <= ipx < W and 0 <= ipy < H and excl[ipy, ipx] > 0:
-                    continue
-                radius = (2.0 + jr * 2.1) if in_forest else (1.4 + jr * 1.4)
-                add(xm, ym, radius, source, in_forest=in_forest, forest_leaf=forest_leaf, min_dist=2.4 if in_forest else 2.2, reject_paths=True)
+                xs_list.append((gx + 0.1 + jx * 0.8) * step_m)
+                ys_list.append((gy + 0.1 + jy * 0.8) * step_m)
+                jrs_list.append(jr)
+        if not xs_list:
+            return
+        xs_arr = np.asarray(xs_list, dtype=np.float64)
+        ys_arr = np.asarray(ys_list, dtype=np.float64)
+        if _HAS_CONTAINS_XY:
+            inside = shapely.contains_xy(poly, xs_arr, ys_arr)
+        else:
+            inside = np.fromiter(
+                (poly.contains(Point(x, y)) for x, y in zip(xs_list, ys_list)),
+                dtype=bool,
+                count=len(xs_list),
+            )
+        idxs = np.flatnonzero(inside)
+        if idxs.size == 0:
+            return
+        pxs, pys = _sat_m_to_px_batch(sat, xs_arr[idxs] + parallax_dx_m, ys_arr[idxs] + parallax_dy_m)
+        ipxs = np.rint(pxs).astype(np.int32)
+        ipys = np.rint(pys).astype(np.int32)
+        md = 2.4 if in_forest else 2.2
+        for pos, k in enumerate(idxs.tolist()):
+            ipx = int(ipxs[pos])
+            ipy = int(ipys[pos])
+            if 0 <= ipx < W and 0 <= ipy < H and excl[ipy, ipx] > 0:
+                continue
+            jr = jrs_list[k]
+            radius = (2.0 + jr * 2.1) if in_forest else (1.4 + jr * 1.4)
+            add(xs_list[k], ys_list[k], radius, source, in_forest=in_forest, forest_leaf=forest_leaf, min_dist=md, reject_paths=True)
 
     # OSM forest/wood infill (dense 4.2m grid) & scrub infill (5.8m grid)
     for poly, lt in forest_records:
@@ -439,26 +570,36 @@ def detect_trees_v4(
     gx1 = int(np.ceil(proj.max_x / step_m))
     gy0 = int(np.floor(proj.min_y / step_m))
     gy1 = int(np.ceil(proj.max_y / step_m))
+    v_xs: list[float] = []
+    v_ys: list[float] = []
+    v_jrs: list[float] = []
     for gx in range(gx0, gx1):
         for gy in range(gy0, gy1):
             h_hex = hashlib.md5(f"vinf_{gx}_{gy}".encode()).hexdigest()
             jx = int(h_hex[:4], 16) / 0xFFFF
             jy = int(h_hex[4:8], 16) / 0xFFFF
             jr = int(h_hex[8:12], 16) / 0xFFFF
-            xm = (gx + 0.1 + jx * 0.8) * step_m
-            ym = (gy + 0.1 + jy * 0.8) * step_m
-            px, py = sat.m_to_px(xm + parallax_dx_m, ym + parallax_dy_m)
-            ipx, ipy = int(round(px)), int(round(py))
-            if not (0 <= ipx < W and 0 <= ipy < H):
-                continue
-            if excl[ipy, ipx] > 0 or dist[ipy, ipx] < dense_r_px:
-                continue
-            if is_urban:
-                vpt = Point(xm, ym)
-                if not _forest_info(vpt)[0] and not _in_park(vpt):
-                    continue
-            radius = 2.0 + jr * 2.0
-            add(xm, ym, radius, "sat_infill", in_forest=True, min_dist=2.6, reject_paths=True)
+            v_xs.append((gx + 0.1 + jx * 0.8) * step_m)
+            v_ys.append((gy + 0.1 + jy * 0.8) * step_m)
+            v_jrs.append(jr)
+    if v_xs:
+        v_xs_arr = np.asarray(v_xs, dtype=np.float64)
+        v_ys_arr = np.asarray(v_ys, dtype=np.float64)
+        pxs, pys = _sat_m_to_px_batch(sat, v_xs_arr + parallax_dx_m, v_ys_arr + parallax_dy_m)
+        ipxs = np.rint(pxs).astype(np.int32)
+        ipys = np.rint(pys).astype(np.int32)
+        valid = (ipxs >= 0) & (ipxs < W) & (ipys >= 0) & (ipys < H)
+        cand = np.flatnonzero(valid)
+        if cand.size:
+            ok = (excl[ipys[cand], ipxs[cand]] == 0) & (dist[ipys[cand], ipxs[cand]] >= dense_r_px)
+            for k in cand[ok].tolist():
+                xm, ym = v_xs[k], v_ys[k]
+                if is_urban:
+                    vpt = Point(xm, ym)
+                    if not _forest_info(vpt)[0] and not _in_park(vpt):
+                        continue
+                radius = 2.0 + v_jrs[k] * 2.0
+                add(xm, ym, radius, "sat_infill", in_forest=True, min_dist=2.6, reject_paths=True)
 
     return trees
 
@@ -482,7 +623,7 @@ def detect_paved_surfaces_from_sat(
     m_per_px = sat.m_per_px * scale
 
     def _to_spx(coords):
-        return np.rint(np.array([sat.m_to_px(x + parallax_dx_m, y + parallax_dy_m) for x, y in coords]) / scale).astype(np.int32)
+        return _coords_to_sat_pts(coords, sat, parallax_dx_m, parallax_dy_m, scale=scale)
 
     excl = np.zeros((sH, sW), dtype=np.uint8)
     for b in osm_data.get("buildings") or []:

@@ -8,6 +8,7 @@ from typing import Any
 from shapely import STRtree, set_precision
 from shapely.geometry import LineString, Point, Polygon
 from shapely.geometry.polygon import orient
+from shapely.prepared import prep as prep_geom
 
 from data_core.fusion.archetypes import parse_osm_color_to_hex
 from data_core.fusion.building_use import special_use
@@ -236,11 +237,96 @@ def sections_for(poly, candidates, base, height, levels, floor_h):
     ]
 
 
+def _point_seg_dist2(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    sx, sy = bx - ax, by - ay
+    l2 = sx * sx + sy * sy
+    if l2 <= 0.0:
+        dx, dy = px - ax, py - ay
+        return dx * dx + dy * dy
+    t = ((px - ax) * sx + (py - ay) * sy) / l2
+    if t <= 0.0:
+        dx, dy = px - ax, py - ay
+    elif t >= 1.0:
+        dx, dy = px - bx, py - by
+    else:
+        dx, dy = px - (ax + t * sx), py - (ay + t * sy)
+    return dx * dx + dy * dy
+
+
+class RoadIndex:
+    """Pre-extracted polyline bounds and endpoints for fast, Shapely-free entrance placement."""
+
+    __slots__ = ("items", "endpoints")
+
+    def __init__(self, lines):
+        items = []
+        endpoints = []
+        for ls in lines or ():
+            coords = tuple((float(c[0]), float(c[1])) for c in ls.coords)
+            if not coords:
+                continue
+            xs = [c[0] for c in coords]
+            ys = [c[1] for c in coords]
+            items.append((min(xs), min(ys), max(xs), max(ys), coords))
+            if len(coords) >= 2:
+                e0, p0 = coords[0], coords[1]
+                endpoints.append((e0[0], e0[1], p0[0] - e0[0], p0[1] - e0[1]))
+                e1, p1 = coords[-1], coords[-2]
+                endpoints.append((e1[0], e1[1], p1[0] - e1[0], p1[1] - e1[1]))
+        self.items = items
+        self.endpoints = endpoints
+
+    def min_distance(self, pts, default: float, limit: float | None = None) -> float:
+        if not self.items or not pts:
+            return default
+        best2 = (limit * limit) if limit is not None else float("inf")
+        found = False
+        for minx, miny, maxx, maxy, coords in self.items:
+            n = len(coords)
+            for px, py in pts:
+                dx = (minx - px) if px < minx else ((px - maxx) if px > maxx else 0.0)
+                dy = (miny - py) if py < miny else ((py - maxy) if py > maxy else 0.0)
+                if dx * dx + dy * dy >= best2:
+                    continue
+                if n == 1:
+                    cx, cy = coords[0]
+                    d2 = (px - cx) ** 2 + (py - cy) ** 2
+                    if d2 < best2:
+                        best2 = d2
+                        found = True
+                    continue
+                ax, ay = coords[0]
+                for idx in range(1, n):
+                    bx, by = coords[idx]
+                    d2 = _point_seg_dist2(px, py, ax, ay, bx, by)
+                    if d2 < best2:
+                        best2 = d2
+                        found = True
+                    ax, ay = bx, by
+        return math.sqrt(best2) if found else (default if limit is None else limit)
+
+    def endpoints_in_box(self, minx: float, miny: float, maxx: float, maxy: float):
+        return [
+            ep for ep in self.endpoints
+            if minx <= ep[0] <= maxx and miny <= ep[1] <= maxy
+        ]
+
+
 def fill_entrances(ring, roads, count, poly, service_roads=None, major_roads=None, residential_block=False):
     """Estimate entrances only for unmapped residential blocks. Prefer courtyard service drives and approach paths."""
+    road_idx = roads if isinstance(roads, RoadIndex) else RoadIndex(roads)
+    service_idx = (
+        service_roads if isinstance(service_roads, RoadIndex)
+        else RoadIndex(service_roads) if service_roads else None
+    )
+    major_idx = (
+        major_roads if isinstance(major_roads, RoadIndex)
+        else RoadIndex(major_roads) if major_roads else None
+    )
+    prep_poly = prep_geom(poly)
+    bminx, bminy, bmaxx, bmaxy = poly.bounds
+    near_eps = road_idx.endpoints_in_box(bminx - 2.65, bminy - 2.65, bmaxx + 2.65, bmaxy + 2.65)
     choices = []
-    service_list = service_roads if service_roads is not None else ()
-    major_list = major_roads if major_roads is not None else ()
     for i, (start, end) in enumerate(zip(ring, ring[1:] + ring[:1])):
         x0, y0 = start
         dx, dy = end[0]-x0, end[1]-y0
@@ -248,41 +334,53 @@ def fill_entrances(ring, roads, count, poly, service_roads=None, major_roads=Non
         if length < 7:
             continue
         nx, ny = dy/length, -dx/length
-        x, y = x0+dx/2, y0+dy/2
-        pt = Point(x+4*nx, y+4*ny)
-        if poly.contains(pt):
+        mx, my = x0+dx/2, y0+dy/2
+        mid_xy = (mx+4*nx, my+4*ny)
+        if prep_poly.contains(Point(mid_xy)):
             continue
-        pts = [Point(x0+dx*t+4*nx, y0+dy*t+4*ny) for t in (.25, .5, .75)]
-        pts = [p for p in pts if not poly.contains(p)] or [pt]
-        distance = min((ls.distance(p) for p in pts for ls in roads), default=20.0)
+        cand_pts = [(x0+dx*t+4*nx, y0+dy*t+4*ny) for t in (.25, .5, .75)]
+        pts = [p for p in cand_pts if not prep_poly.contains(Point(p))] or [mid_xy]
+        distance = road_idx.min_distance(pts, default=20.0)
         score = distance - min(70, length) * .27
         # Approach footways whose endpoints terminate directly at this wall
-        seg = LineString([start, end])
         approach_us: list[float] = []
-        for ls in roads:
-            coords = list(ls.coords)
-            if len(coords) < 2:
-                continue
-            for end_pt, prev_pt in ((coords[0], coords[1]), (coords[-1], coords[-2])):
-                ep = Point(end_pt)
-                if seg.distance(ep) <= 2.6:
-                    u = seg.project(ep)
-                    vx, vy = prev_pt[0] - end_pt[0], prev_pt[1] - end_pt[1]
-                    if 0.04 * length <= u <= 0.96 * length and (vx * nx + vy * ny) > 0:
-                        if all(abs(u - prev_u) >= 3.0 for prev_u in approach_us):
-                            approach_us.append(u)
+        if near_eps:
+            ex1, ey1 = end
+            emin_x = (x0 if x0 < ex1 else ex1) - 2.65
+            emax_x = (ex1 if x0 < ex1 else x0) + 2.65
+            emin_y = (y0 if y0 < ey1 else ey1) - 2.65
+            emax_y = (ey1 if y0 < ey1 else y0) + 2.65
+            inv_len = 1.0 / length
+            ux_dir, uy_dir = dx * inv_len, dy * inv_len
+            u_min, u_max = 0.04 * length, 0.96 * length
+            for ex, ey, vx, vy in near_eps:
+                if ex < emin_x or ex > emax_x or ey < emin_y or ey > emax_y:
+                    continue
+                if (vx * nx + vy * ny) <= 0.0:
+                    continue
+                proj = (ex - x0) * ux_dir + (ey - y0) * uy_dir
+                u = 0.0 if proj <= 0.0 else (length if proj >= length else proj)
+                if u < u_min or u > u_max:
+                    continue
+                rx = ex - (x0 + ux_dir * u)
+                ry = ey - (y0 + uy_dir * u)
+                if rx * rx + ry * ry <= 2.6 * 2.6:
+                    if all(abs(u - prev_u) >= 3.0 for prev_u in approach_us):
+                        approach_us.append(u)
         if approach_us:
             score -= 10.0 * min(len(approach_us), 4)
         if residential_block:
             # Multi-family residential blocks almost always face their courtyard service drive,
             # not an adjacent arterial street or tramway.
-            svc_dist = min((ls.distance(p) for p in pts for ls in service_list), default=99.0)
-            if svc_dist < 14.0:
-                score -= 6.5 - svc_dist * 0.2
-            outer_pts = [Point(x0+dx*t+11*nx, y0+dy*t+11*ny) for t in (.25, .5, .75)]
-            maj_dist = min((ls.distance(p) for p in outer_pts for ls in major_list), default=99.0)
-            if maj_dist < 16.0:
-                score += 6.0
+            if service_idx is not None:
+                svc_dist = service_idx.min_distance(pts, default=99.0, limit=14.0)
+                if svc_dist < 14.0:
+                    score -= 6.5 - svc_dist * 0.2
+            if major_idx is not None:
+                outer_pts = [(x0+dx*t+11*nx, y0+dy*t+11*ny) for t in (.25, .5, .75)]
+                maj_dist = major_idx.min_distance(outer_pts, default=99.0, limit=16.0)
+                if maj_dist < 16.0:
+                    score += 6.0
         choices.append((score, i, start, dx, dy, nx, ny, length, sorted(approach_us)))
     if not choices:
         return []

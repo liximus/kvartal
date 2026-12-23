@@ -121,6 +121,20 @@ class TerrainGrid:
         }
 
 
+_DEM_SESSION: requests.Session | None = None
+
+
+def _get_dem_session() -> requests.Session:
+    global _DEM_SESSION
+    if _DEM_SESSION is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        _DEM_SESSION = sess
+    return _DEM_SESSION
+
+
 def fetch_terrain_grid(
     bbox: TileBBox,
     proj: LocalProjector,
@@ -155,29 +169,21 @@ def fetch_terrain_grid(
     H = (ty1 - ty0 + 1) * 256
     canvas = np.zeros((H, W, 3), dtype=np.uint8)
     coords = [(tx, ty) for tx in range(tx0, tx1 + 1) for ty in range(ty0, ty1 + 1)]
-    sess = None if cache_only else requests.Session()
-    if sess is not None:
-        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
-        sess.mount("https://", adapter)
-        sess.mount("http://", adapter)
-    try:
-        if sess is not None and len(coords) > 1:
-            def _load(xy: tuple[int, int]) -> tuple[int, int, np.ndarray]:
-                tx, ty = xy
-                return tx, ty, _fetch_terrarium_tile(DEM_ZOOM, tx, ty, sess)
+    sess = None if cache_only else _get_dem_session()
+    if sess is not None and len(coords) > 1:
+        def _load(xy: tuple[int, int]) -> tuple[int, int, np.ndarray]:
+            tx, ty = xy
+            return tx, ty, _fetch_terrarium_tile(DEM_ZOOM, tx, ty, sess)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(coords))) as ex:
-                for tx, ty, tile in ex.map(_load, coords):
-                    ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
-                    canvas[oy : oy + 256, ox : ox + 256] = tile
-        else:
-            for tx, ty in coords:
-                tile = _fetch_terrarium_tile(DEM_ZOOM, tx, ty, sess)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(coords))) as ex:
+            for tx, ty, tile in ex.map(_load, coords):
                 ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
                 canvas[oy : oy + 256, ox : ox + 256] = tile
-    finally:
-        if sess is not None:
-            sess.close()
+    else:
+        for tx, ty in coords:
+            tile = _fetch_terrarium_tile(DEM_ZOOM, tx, ty, sess)
+            ox, oy = (tx - tx0) * 256, (ty - ty0) * 256
+            canvas[oy : oy + 256, ox : ox + 256] = tile
 
     c64 = canvas.astype(np.float64)
     elev = (c64[:, :, 0] * 256.0 + c64[:, :, 1] + c64[:, :, 2] / 256.0) - 32768.0

@@ -300,7 +300,7 @@ export class World {
       // Only the main thread builds the clipped terrain mesh.
       const {shore,...terrain}=data.terrain;
       if(shore)terrain.shore={origin:shore.origin,banks:shore.banks};
-      const size=pass==='shell'&&!t.ready&&t.ahead?Math.min(t.size,512):t.size;
+      const size=pass==='shell'&&!t.ready&&(t.ahead||(t.id===this.center&&this.live===0))?Math.min(t.size,512):t.size;
       slot.worker.postMessage({job:slot.job,pass,tile:{...data,terrain},size,patch:t.patch});
     }
   }
@@ -333,7 +333,9 @@ export class World {
       if(refit&&response.status!==200)throw Error('HTTP '+response.status);
       if(response.status===202) {
         t.errors=0;t.stalled=false;t.errorMsg='';
-        t.retry=performance.now()+Math.min(priority===0?450:1200,250+t.tried++*140);
+        const delay=priority===0?Math.min(220,140+t.tried++*40):Math.min(1000,250+t.tried++*140);
+        t.retry=performance.now()+delay;
+        if(priority===0)setTimeout(()=>{if(!this.closing&&this.tiles.get(t.id)===t)this.pump();},delay+10);
         return;
       }
       if(response.status===204){t.failedRoute=requested;t.failed=true;t.settle(false);return;}

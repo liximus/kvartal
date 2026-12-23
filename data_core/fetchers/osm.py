@@ -119,6 +119,21 @@ def _expand_local(raw, bbox):
     return {**raw, "elements": list(merged.values())}
 
 
+_OSM_SESSION: requests.Session | None = None
+
+
+def _get_osm_session() -> requests.Session:
+    global _OSM_SESSION
+    if _OSM_SESSION is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        sess.headers.update({"User-Agent": "3d-map-core/0.1 (research)"})
+        _OSM_SESSION = sess
+    return _OSM_SESSION
+
+
 def fetch_osm_raw(bbox: TileBBox) -> dict[str, Any]:
     """Fetches OSM elements for bbox via official OSM API v0.6 with disk cache.
     Pads the query bbox by ~220m so long straight roads/paths/railways whose nodes sit outside
@@ -146,10 +161,11 @@ def fetch_osm_raw(bbox: TileBBox) -> dict[str, Any]:
         f"?bbox={q_west:.6f},{q_south:.6f},{q_east:.6f},{q_north:.6f}"
     )
     t0 = time.time()
+    sess = _get_osm_session()
     r = None
     for attempt in range(2):
         try:
-            r = requests.get(url, headers={"User-Agent": "3d-map-core/0.1 (research)"}, timeout=(8, 18))
+            r = sess.get(url, timeout=(8, 18))
             if r.status_code in (429, 502, 503, 504) and attempt == 0:
                 time.sleep(1.5)
                 continue

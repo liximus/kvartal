@@ -19,7 +19,7 @@ from data_core.fusion.building_use import worship_height
 from data_core.fusion.landscape import landscape, fit_roof
 from data_core.fusion.archetypes import ARCHETYPES, classify_archetype
 from data_core.fusion.buildings import (
-    PURPOSES, fill_entrances, infer_context, infer_type, match_catalog, partition_conflicts, positive, sections_for,
+    PURPOSES, RoadIndex, fill_entrances, infer_context, infer_type, match_catalog, partition_conflicts, positive, sections_for,
 )
 
 FOOT_ROADS = {"footway", "path", "cycleway", "pedestrian", "steps", "track", "bridleway", "corridor"}
@@ -211,11 +211,16 @@ def _generate_parked_cars(
     trees: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     """Place cars on legal sides with room for through lanes and within parking polygons."""
+    if not drivable_roads and not parkings_clipped:
+        return []
     car_palette = [
         "#e8ecf0", "#d4d8de", "#252930", "#3a404a", "#7e858f",
         "#244778", "#8f2727", "#4f594f", "#c7b99e", "#3d5e7a",
     ]
-    tree_index = STRtree([Point(t["x_m"], t["y_m"]) for t in trees])
+    tree_grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for t in trees:
+        tx, ty = float(t["x_m"]), float(t["y_m"])
+        tree_grid.setdefault((int(tx // 4.0), int(ty // 4.0)), []).append((tx, ty))
     cars: list[dict[str, Any]] = []
     parked: dict[tuple[int,int], list[Polygon]] = {}
     roads = STRtree([LineString(r["coords_m"]).buffer(max(1.4, r["width_m"]*.45), quad_segs=3)
@@ -231,8 +236,14 @@ def _generate_parked_cars(
             if (cx - zx) ** 2 + (cy - zy) ** 2 < 25.0:
                 return False
         # Distance to tree trunks >= 2.2 m
-        if len(tree_index.query(Point(cx,cy),predicate="dwithin",distance=2.2)):
-            return False
+        gx, gy = int(cx // 4.0), int(cy // 4.0)
+        for ix in range(gx - 1, gx + 2):
+            for iy in range(gy - 1, gy + 2):
+                bucket = tree_grid.get((ix, iy))
+                if bucket:
+                    for tx, ty in bucket:
+                        if (cx - tx) ** 2 + (cy - ty) ** 2 <= 4.84:
+                            return False
 
         # Car footprint box (4.3m x 1.85m)
         c, s = math.cos(yaw), math.sin(yaw)
@@ -424,6 +435,9 @@ def build_world_topology(
                        if r["kind"] in {"primary", "secondary", "tertiary", "trunk", "primary_link", "secondary_link"}]
     major_arterials += [LineString(r["coords_m"]) for r in (osm_data.get("railways") or [])
                         if r.get("kind") in {"tram", "rail", "light_rail"} and len(r.get("coords_m") or ()) >= 2]
+    courtyard_index = RoadIndex(courtyard_paths)
+    service_index = RoadIndex(service_drives)
+    major_index = RoadIndex(major_arterials)
     parts_index = STRtree([bp["poly_m"] for bp in building_parts])
     entrance_points = [Point(ent["x"], ent["y"]) for ent in osm_entrances]
     entrance_index = STRtree(entrance_points)
@@ -579,8 +593,8 @@ def build_world_topology(
             if btype not in {"apartments", "residential", "dormitory"}:
                 count = 1
             b_entrances = fill_entrances(
-                ccw, courtyard_paths, count, poly,
-                service_roads=service_drives, major_roads=major_arterials,
+                ccw, courtyard_index, count, poly,
+                service_roads=service_index, major_roads=major_index,
                 residential_block=(btype in {"apartments", "residential", "dormitory"}),
             )
 
@@ -783,7 +797,7 @@ def build_world_topology(
                     "height_m": height_m,
                     "levels": levels,
                 }],
-                "entrances": fill_entrances(ccw, courtyard_paths, 1, poly) if b_type == "house" else [],
+                "entrances": fill_entrances(ccw, courtyard_index, 1, poly) if b_type == "house" else [],
                 "passport": {
                     "arch_class": arch_class,
                     "archetype": arch.id,
@@ -1179,24 +1193,40 @@ def build_world_topology(
         excl_parts.append(Polygon(pg["polygon_m"]).buffer(.4))
     for yp in paved_yard_polys:
         excl_parts.append(yp.buffer(0.25))
-    tree_excl = _prep_geom(unary_union(excl_parts)) if excl_parts else None
+    tree_excl_geom = unary_union(excl_parts) if excl_parts else None
+    if tree_excl_geom is not None and tree_excl_geom.is_empty:
+        tree_excl_geom = None
 
     clean_trees: list[dict[str, Any]] = []
-    walls = STRtree(building_polys_for_union) if building_polys_for_union else None
-    for t in trees:
-        pt = Point(float(t["x_m"]), float(t["y_m"]))
-        if tree_excl is not None and tree_excl.contains(pt):
-            continue
-        # Clamp crown radius by distance to nearest building wall (1.3..3.2 m)
-        r = float(t.get("crown_radius_m", 2.4))
-        if walls is not None:
-            d_wall = building_polys_for_union[walls.nearest(pt)].distance(pt)
-            r = min(r, d_wall - .35)
-        r = max(.85, min(4.8, r))
-        clean_trees.append({
-            **t,
-            "crown_radius_m": round(r, 2),
-        })
+    if trees:
+        import shapely as _shapely
+        from vision.trees_sat import _BuildingGrid
+
+        if tree_excl_geom is not None and hasattr(_shapely, "contains_xy"):
+            t_xs = np.fromiter((float(t["x_m"]) for t in trees), dtype=np.float64, count=len(trees))
+            t_ys = np.fromiter((float(t["y_m"]) for t in trees), dtype=np.float64, count=len(trees))
+            excluded = _shapely.contains_xy(tree_excl_geom, t_xs, t_ys)
+        elif tree_excl_geom is not None:
+            tree_excl = _prep_geom(tree_excl_geom)
+            excluded = [tree_excl.contains(Point(float(t["x_m"]), float(t["y_m"]))) for t in trees]
+        else:
+            excluded = None
+
+        bld_grid = _BuildingGrid(building_polys_for_union, pad_m=5.2) if building_polys_for_union else None
+        for idx, t in enumerate(trees):
+            if excluded is not None and excluded[idx]:
+                continue
+            # Clamp crown radius by distance to nearest building wall (1.3..3.2 m)
+            r = float(t.get("crown_radius_m", 2.4))
+            if bld_grid is not None:
+                d_wall = bld_grid.nearby_wall_dist(float(t["x_m"]), float(t["y_m"]))
+                if d_wall is not None:
+                    r = min(r, d_wall - .35)
+            r = 0.85 if r < 0.85 else (4.8 if r > 4.8 else r)
+            clean_trees.append({
+                **t,
+                "crown_radius_m": round(r, 2),
+            })
 
     # 8. Parked cars (parallel to road tangent, zero crossings/junctions/sidewalks/rails/trees)
     junctions = _find_road_intersections(ground_drivable)
