@@ -160,7 +160,7 @@ class MainActivity : AppCompatActivity() {
                     cacheDir.absolutePath,
                     staticRoot,
                     8767,
-                    2,
+                    1,
                     CityHost(applicationContext)
                 ).toInt()
                 val url = "http://127.0.0.1:$port/debug_renderer/hq_slice.html?mobile=1"

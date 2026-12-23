@@ -69,10 +69,30 @@ android {
         }
     }
 
+    signingConfigs {
+        val defaultKs = file("${System.getProperty("user.home")}/.config/kvartal/release.keystore")
+        val ksPath = System.getenv("ANDROID_KEYSTORE_PATH")
+            ?: if (defaultKs.isFile) defaultKs.absolutePath else null
+        val defaultPassFile = file("${System.getProperty("user.home")}/.config/kvartal/keystore.pass")
+        val ksPass = System.getenv("ANDROID_KEYSTORE_PASS")
+            ?: if (defaultPassFile.isFile) defaultPassFile.readText().trim() else null
+        val ksAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "kvartal"
+        val ksKeyPass = System.getenv("ANDROID_KEY_PASS") ?: ksPass
+
+        if (!ksPath.isNullOrBlank() && !ksPass.isNullOrBlank() && file(ksPath).isFile) {
+            create("release") {
+                storeFile = file(ksPath)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

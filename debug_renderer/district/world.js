@@ -260,6 +260,7 @@ export class World {
   pump() {
     if(this.closing)return;
     const ordered=Array.from(this.tiles.values()).sort((a,b)=>a.priority-b.priority);
+    const anyPending=ordered.some(u=>!u.ready&&!u.failed);
     const now=performance.now(),builds=[];
     for(const t of ordered){
       if(t.failed||t.active)continue;
@@ -268,9 +269,9 @@ export class World {
         continue;
       }
       // A neighbouring chunk may have finished downloading after this
-      // surface was fitted. Debounce those arrivals and keep the old mesh
-      // and collisions active until a complete replacement is available.
-      if(t.ready&&t.refitAt&&now>=t.refitAt&&!t.loading&&!t.replacement&&this.running<3){
+      // surface was fitted. Defer refits until all new tiles have loaded,
+      // and run at most one refit at a time so prepare() never starves new builds.
+      if(!anyPending&&t.ready&&t.refitAt&&now>=t.refitAt&&!t.loading&&!t.replacement&&this.running===0){
         t.refitAt=0;this.fetchTile(t,true);
       }
       // Once driveable, decorations of the centre and predicted tiles
@@ -313,8 +314,8 @@ export class World {
     if(this.info.cache_only)return;
     const check=(a,b)=>{
       const offsets=(a.replacement||a.data)?.terrain.neighbours;
-      if(offsets&&!a.refitAt&&!offsets.some(([x,y])=>a.cx+x===b.cx&&a.cy+y===b.cy))
-        a.refitAt=performance.now()+650;
+      if(offsets&&!offsets.some(([x,y])=>a.cx+x===b.cx&&a.cy+y===b.cy))
+        a.refitAt=performance.now()+1500;
     };
     for(const n of this.tiles.values()){
       if(n===t||!n.data||Math.max(Math.abs(n.cx-t.cx),Math.abs(n.cy-t.cy))!==1)continue;

@@ -199,6 +199,12 @@ def _fast_worker_loop() -> None:
 
         try:
             res_path = build_chunk_fast(cx, cy, out_dir=CHUNKS_DIR)
+            # Pre-warm prepared+gzipped bytes before picking up the next chunk so
+            # the waiting browser gets an instant 200 OK without fighting the GIL.
+            try:
+                _read_cached_chunk_bytes(res_path, want_gzip=True)
+            except Exception:
+                pass
             # Only enqueue HQ if build_chunk_fast didn't already promote 100%-cached chunk to HQ
             if res_path.name.endswith("_fast.json"):
                 _enqueue_hq(cx, cy)

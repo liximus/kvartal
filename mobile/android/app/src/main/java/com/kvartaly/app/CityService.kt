@@ -27,7 +27,7 @@ open class CityService : Service() {
                 Python.getInstance().getModule("data_core.mobile_server").callAttr(
                     "start_city_server", filesDir.absolutePath, cacheDir.absolutePath,
                     intent.getStringExtra("origin"), intent.getBooleanExtra("offline", false),
-                    intent.getIntExtra("workers", 2)
+                    intent.getIntExtra("workers", 1)
                 ).toInt()
             } catch (exc: Throwable) {
                 Log.e("CityService", "City startup failed", exc)

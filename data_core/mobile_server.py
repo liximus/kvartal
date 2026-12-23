@@ -16,7 +16,7 @@ def start_mobile_server(
     cache_dir: str,
     static_root: str | None = None,
     port: int = 8767,
-    workers: int = 2,
+    workers: int = 1,
     city_host=None,
 ) -> int:
     """Start chunk_server on 127.0.0.1 in a daemon thread without ML/HQ deps.
